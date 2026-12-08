@@ -1,8 +1,6 @@
 <div align="center">
 
-![codex-spring icon](assets/icon.png)
-
-# codex-spring
+<h1 align="center"><img src="assets/icon.png" alt="codex-spring" width="48" valign="middle"> codex-spring</h1>
 
 **让 ChatGPT 桌面端内置的 Codex，用上任意 OpenAI 兼容模型。**
 
