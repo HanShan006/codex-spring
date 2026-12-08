@@ -9,7 +9,8 @@
 | ChatGPT 桌面端内置 Codex | 0.174.0-alpha.17 | ✅ | `wire_api = "responses"` |
 | Python | 3.9（macOS `/usr/bin/python3`）、3.11 | ✅ | 纯标准库 |
 | Agnes `/v1/responses` | 纯文本请求 | ✅ | 直通路径 |
-| Agnes `/v1/chat/completions` | 带图片请求 | ✅ | 协议桥路径 |
+| Agnes `/v1/chat/completions` | 图片理解（一次性、无工具） | ✅ | `prepass` 默认路径 |
+| Agnes `/v1/responses` | 带图片请求（描述已注入为文本） | ✅ | 图片前置后原生直连 |
 | macOS | launchd + `.app` 登录项 | ✅ | 部分环境 launchd 报 rc=5，`.app` 兜底 |
 
 ## 理论兼容、未实测

@@ -17,8 +17,8 @@ tail -f ~/.codex/agnes-proxy/proxy.err.log   # 或你启动时重定向的 stder
 | `tools.0.type: namespace` / `invalid tool type` | Codex 发来的 `{"type":"namespace",...}` | `flatten_tools()` 展平；`restore_namespace_calls()` 还原 |
 | `ResponseInput` / `input.*.output must be string` | `function_call_output.output` 是对象数组 | `sanitize_input()` 的 `flatten_output()` |
 | `tool_choice` 不允许 / no tools | 工具定义在 `input.additional_tools` | `sanitize_input()` 提取 + `rewrite_request()` 合并 |
-| `107 validation errors` / `input_image` 不支持 | 消息里带图片 | `responses_input_has_image()` → `convert_to_chat()` 协议桥 |
-| `validate_thinking_parts_role` / reasoning item 不允许 | 回传的 `reasoning` item | 直通路径剥离；桥接路径转 `reasoning_content` |
+| `107 validation errors` / `input_image` 不支持 | 消息里带图片 | `prepass_images()` 一次性理解 → 描述注入 → 原生 `/v1/responses` 直连（旧桥可回滚） |
+| `validate_thinking_parts_role` / reasoning item 不允许 | 回传的 `reasoning` item | `sanitize_input()` 一律剥离 |
 | `function_call` 缺 `id` / `status` | 上游对自己生成的工具调用要求严格 | `convert_to_chat()` 补字段 |
 | 模型名 404 | Codex 内置模型名 | `map_model()` 映射为 `--model` |
 | 20 万 token 不压缩、开始复读计划 | `models.json` 缺 `auto_compact_token_limit` | 补 `"auto_compact_token_limit": 120000`、`"effective_context_window_percent": 90`，重启 Codex |
@@ -50,13 +50,15 @@ tail -f ~/.codex/agnes-proxy/proxy.err.log   # 或你启动时重定向的 stder
 
 ## 图片场景排查
 
-设置 `CODEX_SPRING_DEBUG_LOG=/tmp/codex-spring-bridge.log` 后重启代理，日志会记录：
+默认 `prepass` 模式下，代理日志（stderr / `proxy.err.log`）会记录：
 
-- `[chat-raw]` 上游原始 Chat SSE 分片；
-- `[emit]` 转写后发给 Codex 的 Responses 事件；
-- `[=== bridge start ===]` 每次桥接的请求体摘要。
+- `vision described in Xs (N chars)`：图片理解成功及耗时；
+- `vision prepass: N image(s) -> M chars text`：描述已注入、回归直连；
+- `vision describe failed` / `vision prepass skipped`：理解失败或跳过，此时用占位符继续，不会卡住。
 
-**注意：dump 可能包含用户内容和工具参数，排查完立即删除，不要公开传播。**
+若怀疑图片理解结果不理想，可临时设 `CODEX_SPRING_IMAGE_MODE=bridge` 切回旧协议桥对比。
+
+**旧桥 dump**：设置 `CODEX_SPRING_DEBUG_LOG=/tmp/codex-spring-bridge.log` 后会额外记录 `[chat-raw]` / `[emit]` / `[=== bridge start ===]`。dump 可能包含用户内容和工具参数，排查完立即删除，不要公开传播。
 
 ## 安全边界
 

@@ -22,6 +22,7 @@ codex-spring —— 让 Codex 桌面端用上任意 OpenAI 兼容模型的轻量
 """
 
 import argparse
+import hashlib
 import json
 import os
 import random
@@ -32,10 +33,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
+from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.3.0"
+__version__ = "0.4.0"
 
 UPSTREAM = os.environ.get("CODEX_SPRING_UPSTREAM", "https://apihub.agnes-ai.com").rstrip("/")
 DEFAULT_MODEL = os.environ.get("CODEX_SPRING_MODEL", "agnes-3.0-flash")
@@ -63,7 +65,37 @@ NUDGE_MSG = ("[系统提示] 你上一轮没有输出任何内容就结束了回
 # 1870 token 的 CONTEXT CHECKPOINT + 6 步执行计划，finish_reason=stop，零工具调用）。
 PLAN_NUDGE_MSG = ("[系统提示] 你上一轮只输出了交接摘要或执行计划，没有调用任何工具。"
                   "请立即开始执行：直接调用工具完成计划中的第一步，不要再复述计划或摘要。")
-AUTO_CONTINUE_MAX = 2  # 单个客户端请求最多自动续跑次数（空回合与计划回合共享）
+# 第三种卡住形态：只输出一句"我先去定位/继续/收到，我继续"的过渡承诺，零工具调用。
+# 真实案例：flash 在带图长任务里连续输出"先定位这个场景"「继续。先定位这个场景」，
+# 每轮 8~14 token、零工具调用，直到第 4 轮才真正动手。短句既非空也非长计划，旧判定漏掉。
+STALL_NUDGE_MSG = ("[系统提示] 你连续几轮只说要做什么（\"我先定位/继续/收到，我继续\"），"
+                   "却没有真正调用任何工具。现在立即调用工具执行第一步，"
+                   "不要再输出任何\"我将要/先去/继续\"的过渡语。")
+AUTO_CONTINUE_MAX = 2  # 单个客户端请求最多自动续跑次数（空回合/计划回合/承诺回合共享）
+
+# 图片桥是否回传历史推理块（reasoning -> reasoning_content）。
+# 实测：保留 34~90 条 reasoning_content 会让模型陷入"承诺不执行"复读
+# （prompt 膨胀到 100K，历史里全是"我要去定位/马上动手"却没执行的推理），
+# 输出退化为 8~14 token 的过渡语、零工具调用。直通模式一直丢弃推理块且工作正常。
+# 默认丢弃；设 CODEX_SPRING_KEEP_REASONING=1 可回滚到旧行为。
+KEEP_BRIDGE_REASONING = os.environ.get("CODEX_SPRING_KEEP_REASONING", "0") == "1"
+
+# ---- 图片处理策略（默认前置理解，直连执行）----
+# prepass：有图时先用 /v1/chat/completions 做一次性图片理解，把描述以文本注入，
+#          随后整条请求仍走 /v1/responses 直连；工具/SSE 全程原生，无协议桥。
+# bridge：旧方案，整条会话切 Chat 并转写 SSE；带图长任务易"承诺不执行"。
+IMAGE_MODE = os.environ.get("CODEX_SPRING_IMAGE_MODE", "prepass").lower()
+VISION_PROMPT = (
+    "请用中文详细描述这张图片的内容，供另一个只能看到文字的 AI 助手继续执行任务。"
+    "要求：\n"
+    "1. 如果是界面截图，逐字抄录所有可见文字（标题、按钮、标签、报错），"
+    "并说明哪些元素重叠/遮挡/错位；\n"
+    "2. 如果是代码截图，逐行完整抄录代码；\n"
+    "3. 如果是图表/文档，列出关键数据与结论；\n"
+    "4. 只描述图片里客观存在的内容。不要说'我会/我先/接下来'，不要提建议或下一步计划。"
+)
+VISION_CACHE = OrderedDict()
+VISION_CACHE_MAX = 64
 
 # 需要改名映射的工具类型: codex 名 -> agnes 认的 名
 TOOL_TYPE_RENAMES = {
@@ -90,6 +122,17 @@ _rate_slots = threading.BoundedSemaphore(RATE_MAX_CONCURRENT)
 # 全局冷却（借鉴 litellm 的 provider cooldown）：一旦撞 429，所有并发请求
 # 一齐暂停到冷却期结束，避免重试风暴轮流撞限流。
 _cooldown_until = [0.0]
+
+# 上游网络出口：WorkBuddy/CodeBuddy 拉起的 shell 会注入 HTTPS_PROXY，
+# 部分内置代理对上游 TLS 握手直接 EOF。可用 CODEX_SPRING_PROXY 覆盖；
+# 设为空字符串则直连不走代理。默认跟随系统 urllib 的代理环境。
+UPSTREAM_PROXY = os.environ.get("CODEX_SPRING_PROXY", None)
+if UPSTREAM_PROXY:
+    _opener = urllib.request.build_opener(urllib.request.ProxyHandler({
+        "http": UPSTREAM_PROXY, "https": UPSTREAM_PROXY,
+    }))
+else:
+    _opener = urllib.request.build_opener()  # 跟随系统代理环境
 
 
 def _parse_retry_after(v):
@@ -136,7 +179,7 @@ def _open_with_ratelimit(req, what):
     for attempt in range(1, RATE_MAX_RETRIES + 1):
         _rate_acquire()
         try:
-            return urllib.request.urlopen(req, timeout=300)
+            return _opener.open(req, timeout=300)
         except urllib.error.HTTPError as e:
             last_err = e
             body = b""
@@ -342,9 +385,9 @@ def sanitize_input(payload, keep_images=False):
             notes.append("dropped non-dict item")
             continue
         itype = it.get("type")
-        if keep_images and itype == "reasoning":
-            # 桥接模式：reasoning 放行，由 convert_to_chat 转成 reasoning_content
-            # （直通模式必须剥掉，/v1/responses 不认 reasoning item）
+        if keep_images and itype == "reasoning" and KEEP_BRIDGE_REASONING:
+            # 回滚开关开启时才放行 reasoning。默认丢弃——见 KEEP_BRIDGE_REASONING 注释：
+            # 保留历史推理会把 prompt 撑到 100K 并让模型复读"承诺不执行"。
             kept.append(it)
             continue
         if itype == "additional_tools":
@@ -489,6 +532,119 @@ def responses_input_has_image(j):
                         "input_image", "output_image", "image_url"):
                     return True
     return False
+
+
+def _vision_fingerprint(url):
+    """图片 URL（常是 data URI）的短指纹，用于缓存描述。"""
+    try:
+        return hashlib.sha256(url.encode("utf-8", "replace")).hexdigest()[:20]
+    except Exception:
+        return hashlib.sha256(str(url).encode("utf-8", "replace")).hexdigest()[:20]
+
+
+def _vision_describe_one(image_url, headers):
+    """调 Chat Completions 做一次性图片理解，返回描述文本；失败返回 None。"""
+    user_content = [
+        {"type": "text", "text": VISION_PROMPT},
+        {"type": "image_url", "image_url": {"url": image_url}},
+    ]
+    body = json.dumps({
+        "model": DEFAULT_MODEL,
+        "messages": [{"role": "user", "content": user_content}],
+        "stream": False,
+        "max_tokens": 2048,
+    }, ensure_ascii=False).encode("utf-8")
+    h = {k: v for k, v in headers.items()
+         if k.lower() not in ("content-length", "host", "accept-encoding")}
+    h["Content-Type"] = "application/json"
+    h["Accept"] = "application/json"
+    h["Content-Length"] = str(len(body))
+    req = urllib.request.Request(UPSTREAM + "/v1/chat/completions",
+                                 data=body, method="POST", headers=h)
+    t0 = time.monotonic()
+    try:
+        resp = _open_with_ratelimit(req, "vision describe")
+        j = json.loads(resp.read())
+        desc = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+        if isinstance(desc, list):
+            desc = "".join(
+                (seg.get("text") or "") if isinstance(seg, dict) else str(seg)
+                for seg in desc
+            )
+        desc = str(desc).strip()
+        log("vision described in %.1fs (%d chars)" % (time.monotonic() - t0, len(desc)))
+        return desc or None
+    except Exception as e:
+        log("vision describe failed: %r" % (e,))
+        return None
+
+
+def prepass_images(j, headers):
+    """有图时：图片 -> Chat 一次性理解 -> 文字描述注入回 input；返回是否改动。"""
+    items = j.get("input")
+    if not isinstance(items, list):
+        return False
+    changed = False
+    new_items = []
+    for it in items:
+        if not isinstance(it, dict) or it.get("type") != "message":
+            new_items.append(it)
+            continue
+        c = it.get("content")
+        if not isinstance(c, list):
+            new_items.append(it)
+            continue
+        has_img = any(isinstance(s, dict) and s.get("type") in (
+            "input_image", "output_image", "image_url") for s in c)
+        if not has_img:
+            new_items.append(it)
+            continue
+        texts, urls = [], []
+        for seg in c:
+            if not isinstance(seg, dict):
+                continue
+            st = seg.get("type")
+            if st in ("input_text", "output_text", "text", "summary_text"):
+                texts.append(seg.get("text") or "")
+            elif st in ("input_image", "output_image", "image_url"):
+                u = seg.get("image_url")
+                if isinstance(u, dict):
+                    u = u.get("url")
+                if not u:
+                    u = seg.get("url")
+                if u:
+                    urls.append(u)
+        if not urls:
+            new_items.append(it)
+            continue
+        descs = []
+        for u in urls:
+            fp = _vision_fingerprint(u)
+            if fp in VISION_CACHE:
+                VISION_CACHE.move_to_end(fp)
+                descs.append(VISION_CACHE[fp])
+                continue
+            d = _vision_describe_one(u, headers)
+            if d is None:
+                d = "[图片内容无法解析]"
+            VISION_CACHE[fp] = d
+            while len(VISION_CACHE) > VISION_CACHE_MAX:
+                VISION_CACHE.popitem(last=False)
+            descs.append(d)
+        parts = list(texts)
+        for idx, d in enumerate(descs, 1):
+            parts.append("\n[图片 %d 内容]\n%s" % (idx, d))
+        merged = "\n".join(x for x in parts if x)
+        new_it = dict(it)
+        new_it["content"] = merged
+        new_items.append(new_it)
+        changed = True
+        with _lock:
+            _stats["vision_prepassed"] = _stats.get("vision_prepassed", 0) + 1
+        log("vision prepass: %d image(s) -> %d chars text" % (len(urls), len(merged)))
+    if changed:
+        j["input"] = new_items
+    return changed
 
 
 def convert_to_chat(j):
@@ -664,6 +820,34 @@ def _is_plan_only(text, has_tool_calls):
     return len(t) >= 1200 and sum(m in t or m in upper for m in plan_marks) >= 2
 
 
+def _is_stall_only(text, has_tool_calls):
+    """识别「只说一句过渡承诺就收工」的短句回合（有文本、零工具调用）。"""
+    if has_tool_calls or not text:
+        return False
+    t = text.strip()
+    # 真实案例："复述需求 + 我会先按...定位...修掉...验证" 约 75 字，
+    # 旧 intent 表只有"我先"，整句未命中，被当作正常回答放行后停住。
+    if not (4 <= len(t) <= 240):
+        return False
+    intent = ("我先", "我会先", "我会", "我先去", "我先按", "我来", "我先来",
+              "我继续", "继续。", "收到", "明白了", "好的，我",
+              "接下来我", "下一步我", "我现在", "现在开始", "刚要动手", "马上",
+              "我先把", "先定位", "先查", "先找", "先看一下", "先确认", "先按",
+              "先做", "先把", "先去", "先看", "再直接", "接着我", "然后我",
+              "我将", "我准备", "我打算", "我再")
+    if not any(k in t for k in intent):
+        return False
+    future = ("定位", "查清", "复查", "确认", "看看", "检查", "处理", "修", "改",
+              "渲染", "验证", "逐一", "逐个", "继续", "动手", "开始", "排查", "读取",
+              "执行", "完成", "解决", "修复", "调整", "跟进", "写", "跑")
+    return any(k in t for k in future)
+
+
+def _is_noop_turn(text, has_tool_calls):
+    """三类"没真正干活就收工"的回合统一判定。"""
+    return _is_plan_only(text, has_tool_calls) or _is_stall_only(text, has_tool_calls)
+
+
 def _remap_sse_ids(raw, tag):
     """续跑的第二段流重新编号 item id，避免与第一段流撞 id。"""
     if not tag:
@@ -725,6 +909,17 @@ class Handler(BaseHTTPRequestHandler):
         is_stream = False
         chat_mode = False
         if body:
+            # 图片前置（默认）：一次性 Chat 理解 -> 描述注入 -> 原生 Responses 直连。
+            # 图片替换成文本后，rewrite_request 的图片检测为 False，天然走直连。
+            # 设 CODEX_SPRING_IMAGE_MODE=bridge 回滚到旧协议桥。
+            if IMAGE_MODE == "prepass":
+                try:
+                    _pj = json.loads(body)
+                    if isinstance(_pj, dict) and responses_input_has_image(_pj):
+                        if prepass_images(_pj, headers):
+                            body = json.dumps(_pj, ensure_ascii=False).encode("utf-8")
+                except Exception as e:
+                    log("vision prepass skipped: %r" % (e,))
             body, ns_map, changed, chat_mode = rewrite_request(body, DEFAULT_MODEL)
             try:
                 is_stream = bool(json.loads(body).get("stream"))
@@ -926,15 +1121,18 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         if got_output:
-            # 计划/交接摘要回合：文本照常发给用户，但扣住 completed，追加执行指令重发
-            if nudges_left > 0 and _is_plan_only("".join(text_buf), saw_tool_call):
-                log("plan-only output on %s (%.1fs), nudges_left=%d"
-                    % (self.path, time.monotonic() - t0, nudges_left))
+            # 没真正干活的回合（长计划/短承诺）：扣住 completed，追加执行指令重发
+            _txt = "".join(text_buf)
+            if nudges_left > 0 and _is_noop_turn(_txt, saw_tool_call):
+                _kind = "plan" if _is_plan_only(_txt, saw_tool_call) else "stall"
+                _msg = PLAN_NUDGE_MSG if _kind == "plan" else STALL_NUDGE_MSG
+                log("%s-only output on %s (%.1fs), nudges_left=%d"
+                    % (_kind, self.path, time.monotonic() - t0, nudges_left))
                 try:
                     resp.close()
                 except Exception:
                     pass
-                new_body = _build_nudged_body(body, PLAN_NUDGE_MSG)
+                new_body = _build_nudged_body(body, _msg)
                 if new_body:
                     h = dict(headers)
                     h["Content-Length"] = str(len(new_body))
@@ -1048,7 +1246,14 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         try:
-            model = json.loads(chat_body).get("model", DEFAULT_MODEL)
+            _cb = json.loads(chat_body)
+            model = _cb.get("model", DEFAULT_MODEL)
+            # 诊断：确认图片桥请求里工具定义/图片/推理块的实际数量，便于定位"只说不做"
+            _n_tools = len(_cb.get("tools") or [])
+            _n_rc = sum(1 for m in (_cb.get("messages") or [])
+                        if isinstance(m, dict) and m.get("reasoning_content"))
+            log("chat bridge payload: %d msgs, %d tools, %d reasoning_content"
+                % (len(_cb.get("messages") or []), _n_tools, _n_rc))
         except Exception:
             model = DEFAULT_MODEL
         resp_id = "resp_bridge_%d" % threading.get_ident()
@@ -1222,10 +1427,12 @@ class Handler(BaseHTTPRequestHandler):
                                   "output_index": st["output_index"], "delta": a})
             finalize()
             plan_text = "".join(msg_state["full"]) if msg_state else ""
-            if got_out[0] and nudges_left > 0 and _is_plan_only(plan_text, bool(calls)):
-                log("chat bridge plan-only output -> auto-continue (left=%d, %.1fs)"
-                    % (nudges_left, time.monotonic() - t0))
-                nb = _build_nudged_chat_body(chat_body, PLAN_NUDGE_MSG)
+            if got_out[0] and nudges_left > 0 and _is_noop_turn(plan_text, bool(calls)):
+                _kind = "plan" if _is_plan_only(plan_text, bool(calls)) else "stall"
+                _msg = PLAN_NUDGE_MSG if _kind == "plan" else STALL_NUDGE_MSG
+                log("chat bridge %s-only output -> auto-continue (left=%d, %.1fs)"
+                    % (_kind, nudges_left, time.monotonic() - t0))
+                nb = _build_nudged_chat_body(chat_body, _msg)
                 if nb:
                     self._bridge_chat(nb, headers, ns_map, nudges_left - 1,
                                       "c%d_" % (AUTO_CONTINUE_MAX - nudges_left))

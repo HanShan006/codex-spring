@@ -4,19 +4,15 @@
 
 **让 ChatGPT 桌面端内置的 Codex，用上任意 OpenAI 兼容模型。**
 
-一个单文件、零依赖、只监听 `127.0.0.1` 的轻量协议桥：把 Codex 新版 Responses API 里第三方端点吃不下的字段在转发前抹平；带图片时自动切到 Chat Completions，再把响应实时转回 Responses SSE。
+一个单文件、零依赖、只监听 `127.0.0.1` 的轻量协议桥：把 Codex 新版 Responses API 里第三方端点吃不下的字段在转发前抹平。带图片时先用 Chat Completions 做**一次性图片理解**、把描述以文本注入请求，之后**全程走原生 Responses 直连**——工具调用和 SSE 都不再转写，从根上避免了长任务里"只承诺不执行"的退化。
 
-![CI](https://github.com/HanShan006/codex-spring/actions/workflows/tests.yml/badge.svg)
-
-![Python](https://img.shields.io/badge/Python-3.8%2B-blue?logo=python\&logoColor=white)
-
-![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
-
-![Version](https://img.shields.io/badge/version-0.3.0-orange)
-
-
-
-![License](https://img.shields.io/badge/license-MIT-blue)
+<p align="center">
+  <img src="https://github.com/HanShan006/codex-spring/actions/workflows/tests.yml/badge.svg" alt="CI">
+  <img src="https://img.shields.io/badge/Python-3.8%2B-blue?logo=python&logoColor=white" alt="Python">
+  <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Dependencies"><br>
+  <img src="https://img.shields.io/badge/version-0.4.0-orange" alt="Version">
+  <img src="https://img.shields.io/badge/license-MIT-blue" alt="License">
+</p>
 
 [快速开始](#-快速开始60-秒) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
 
@@ -40,8 +36,9 @@ codex-spring 把这些差异挡在本地一层，让上游看到的是它认识�
 | `ResponseInput` 反序列化 400     | `function_call_output.output` 发成对象数组，上游只认字符串                    | 数组拼接成纯字符串                                                                                                                        |
 | `tool_choice` 400            | 工具定义内嵌在 `input.additional_tools`、顶层 tools 为空但 tool_choice 还在    | 提取合并到顶层；合并后仍无工具则删掉 tool_choice                                                                                                   |
 | 模型名 404                      | Codex 内置模型名上游不认                                                 | 未命中 `--model` 的名字统一映射                                                                                                            |
-| `107 validation errors`      | 上游 `/v1/responses` 不收图片（图片只在 Chat Completions 支持）               | **按请求动态切协议**：检测到 `input_image` 就转 `/v1/chat/completions`（图片→`image_url`、工具历史→`tool_calls`/`tool`），再把 Chat SSE 实时转回 Responses SSE |
-| reasoning 回传 400             | `/v1/responses` 不认 reasoning item；Chat 端点接受 `reasoning_content` | 直通路径剥离 reasoning；桥接路径转成 `reasoning_content`，**保住推理链**                                                                            |
+| `107 validation errors`      | 上游 `/v1/responses` 不收图片（图片只在 Chat Completions 支持）               | **图片前置理解**：有图时先用 `/v1/chat/completions` 做一次性理解（只发图片 + 提示词，不带工具），把描述以文本注入原请求，随后整条请求走原生 `/v1/responses` 直连 |
+| reasoning 回传 400             | `/v1/responses` 不认 reasoning item；Chat 端点接受 `reasoning_content` | 一律剥离 reasoning item；图片理解只在独立的最小请求里发生，不污染主会话的推理链                                                                            |
+| **带图长任务"只承诺不执行"**      | 旧方案把整条会话切 Chat + SSE 转写，历史 reasoning 膨胀、工具还原出错，模型反复输出"我先定位…"就收工 | 图片理解前置后工具走原生 Responses；外加**短承诺句/计划回合自动续跑**，识别"只说不做"的回合并追加执行指令重发                                                   |
 | `429 Too Many Requests` 重试风暴 | 每轮百 K token 的大请求触发配额限流；单请求退避时并发请求继续撞                            | 全局限速（最小间隔 + 并发上限）+ 429/5xx 指数退避抖动 + Retry-After 双格式解析 + **429 全局冷却**，代理层消化，不耗 Codex 重试预算                                         |
 | 上游流中途断掉                      | 直通流被提前掐断、没有 `response.completed`                                | 合成 `response.failed` SSE 收尾，Codex 明确感知失败并走自身重试                                                                                   |
 | **空消息 / 只写计划就收工**            | 模型输出 `""` 或 `\n\n`；或输出一整段交接摘要后 `stop`，零工具调用                     | **自动续跑**：拦下空回合/计划回合，追加「立即执行」指令向上游重发，最多 2 次；Codex 不消耗回合，用户不用手打「继续」                                                                |
@@ -107,20 +104,21 @@ curl http://127.0.0.1:15721/v1/models -H "Authorization: Bearer $KEY"
 ```mermaid
 flowchart LR
     A[ChatGPT 桌面端<br/>内置 Codex] -->|Responses API<br/>127.0.0.1:15721| B{codex-spring}
-    B -->|无图片：清洗后直通| C[/v1/responses\]
-    B -->|有图片：协议桥| D[/v1/chat/completions\]
-    D -->|Chat SSE 实时转写<br/>回 Responses SSE| B
+    B -->|有图片：一次性理解| D[/v1/chat/completions<br/>只发图片+提示词\]
+    D -->|图片描述注入为文本| B
+    B -->|全程原生 Responses 直连| C[/v1/responses\]
     C --> E[(OpenAI 兼容上游)]
-    D --> E
-    B -.->|空回合 / 计划回合<br/>自动追加指令重发| B
+    B -.->|空/计划/承诺回合<br/>自动追加指令重发| B
 ```
 
 `spring_proxy.py` 的处理链：
 
-1. `rewrite_request()`：模型名映射、namespace 工具展平、input 清洗、`tool_choice` 修正；
-2. 图片检测：有图 → `convert_to_chat()` → Chat 桥；无图 → 直通；
-3. 响应侧：`restore_namespace_calls()` 还原工具调用；限速、退避、断流收尾；
-4. `_relay_stream()` / `_bridge_chat()`：产出检测 + 空回合/计划回合自动续跑。
+1. `prepass_images()`（有图时）：把图片单独发给 Chat 做一次性理解，描述以文本注入原 input，图片 part 随之消失；
+2. `rewrite_request()`：模型名映射、namespace 工具展平、input 清洗、`tool_choice` 修正；
+3. `/v1/responses` 原生直连：工具调用、流式 SSE 全部原生，无需协议转换；
+4. 响应侧：`restore_namespace_calls()` 还原工具调用；限速、退避、断流收尾；产出检测 + 空/计划/承诺回合自动续跑。
+
+> 旧方案（`convert_to_chat()` + `_bridge_chat()` 整条会话转写）保留在代码里，设 `CODEX_SPRING_IMAGE_MODE=bridge` 可回滚。默认 `prepass` 为上面的新架构。
 
 ## ⚙️ 配置参考
 
@@ -133,13 +131,15 @@ flowchart LR
 | `CODEX_SPRING_MAX_CONCURRENT` | `2`               | 上游最大并发                      |
 | `CODEX_SPRING_RETRIES`        | `6`               | 429/5xx 最大重试次数              |
 | `CODEX_SPRING_DEBUG_LOG`      | 空（关闭）             | 设置路径后记录桥接事件 dump            |
+| `CODEX_SPRING_IMAGE_MODE`     | `prepass`         | `prepass`=图片前置理解+直连；`bridge`=旧整会话协议桥 |
+| `CODEX_SPRING_PROXY`          | 跟随系统             | 上游网络出口代理；设为空则直连。解决部分内置代理 TLS 握手 EOF 问题       |
 
 旧版 `AGNES_*` 变量名仍兼容（新名优先）。命令行参数始终优先于环境变量。
 
 ## ❓ FAQ
 
 **Q：和 LiteLLM 的本质区别？**  
-A：LiteLLM 是 N×M 通用网关（Rust core + Python SDK + DB + Dashboard），本项目是 1×1 桌面端专用桥（一个 1300 行的 Python 文件）。协议切换方式也不同：LiteLLM 按 provider 静态配置，本项目按**单个请求**判断有无图片动态切换。
+A：LiteLLM 是 N×M 通用网关（Rust core + Python SDK + DB + Dashboard），本项目是 1×1 桌面端专用桥（一个 1500 行的 Python 文件）。对图片的处理也不同：LiteLLM 按 provider 静态配置协议，本项目只在**请求进入时**把图片抽出来做一次性理解，其余全程原生 Responses 直连。
 
 **Q：上游原生完整支持 Responses API（含图片、reasoning），还需要吗？**  
 A：不需要。那种情况直接把 `base_url` 指向上游即可。

@@ -2,6 +2,17 @@
 
 本项目的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.4.0] - 2026-12-09
+
+### Changed
+- **图片处理架构重构**：默认 `prepass` —— 有图时先用 `/v1/chat/completions` 做一次性图片理解（只发图片 + 描述提示词、不带工具），把描述以文本注入原请求，随后全程走原生 `/v1/responses` 直连。工具调用与 SSE 不再经过 Chat 桥，从根上消除长任务「只承诺不执行」的退化。旧整会话协议桥保留，`CODEX_SPRING_IMAGE_MODE=bridge` 可回滚。
+- 图片描述按 URL 指纹 LRU 缓存（64 条），多轮对话不重复理解同一张图；理解失败写占位符，主流程继续。
+- 短承诺句自动续跑：识别「我先定位／继续／收到，我继续」以及「复述需求 + 我会先按…验证」这类零工具过渡回合，追加执行指令重发。
+
+### Added
+- `CODEX_SPRING_PROXY` 配置项：指定上游网络出口代理，规避部分内置代理的 TLS 握手 EOF。
+- README / DESIGN / TROUBLESHOOTING / COMPATIBILITY 同步新架构。
+
 ## [Unreleased]
 
 ### Added

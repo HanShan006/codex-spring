@@ -72,6 +72,28 @@ class ProtocolTests(unittest.TestCase):
         self.assertIsNotNone(spring._parse_retry_after("Wed, 21 Oct 2015 07:28:00 GMT"))
         self.assertIsNone(spring._parse_retry_after("nonsense"))
 
+    def test_stall_only_detection(self):
+        """短承诺句（我先定位/继续）识别为无产出，正常短回答不误伤。"""
+        stalls = ["先定位这个场景是哪个文件，看布局代码。", "继续。先定位这个场景。",
+                  "收到，我继续。我先把每个场景逐格复查一遍。",
+                  "没断，刚要动手。现在开始定位这个场景。",
+                  # 2026-12-08 实测："复述需求 + 我会先按...验证" 长承诺句，
+                  # 旧 intent 表只有"我先"，整句漏判后直接停住。
+                  "我看到你指的是画面里的四个分镜标题/大标题互相叠到正文和控件上了。"
+                  "我会先按截图里的文案定位对应合成页，再直接修掉重叠并做一轮布局验证。"]
+        normals = ["橙色", "这个场景有重叠问题，建议调整标题位置。",
+                   "已修复，字幕关键词改为 #FF7A18。",
+                   "这是一份完整的项目总结报告，包含三个部分：架构、实现和测试。"]
+        for t in stalls:
+            self.assertTrue(spring._is_stall_only(t, False), t)
+        for t in normals:
+            self.assertFalse(spring._is_stall_only(t, False), t)
+        # 有工具调用时不算空转
+        self.assertFalse(spring._is_stall_only("先定位这个场景", True))
+        # 统一判定函数覆盖两类
+        self.assertTrue(spring._is_noop_turn("继续。先定位这个场景。", False))
+        self.assertTrue(spring._is_noop_turn(PLAN, False))
+
     def test_plan_only_detection(self):
         self.assertTrue(spring._is_plan_only(PLAN, False))
         self.assertFalse(spring._is_plan_only(PLAN, True))       # 已调用工具
@@ -101,23 +123,64 @@ class ProtocolTests(unittest.TestCase):
         self.assertFalse(chat_mode)
         self.assertNotIn("tool_choice", json.loads(new))
 
-    def test_rewrite_request_switches_to_chat_for_images(self):
+    def test_prepass_images_replaces_image_with_description(self):
+        """默认策略：图片经一次性理解后以文本注入，不再走 chat 协议桥。"""
+        spring.VISION_CACHE.clear()
+        spring._vision_describe_one = lambda u, h: "截图显示标题叠在正文上"
+        try:
+            j = {"input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "帮我修这个重叠"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ]}]}
+            changed = spring.prepass_images(j, {})
+            self.assertTrue(changed)
+            self.assertFalse(spring.responses_input_has_image(j))
+            content = j["input"][0]["content"]
+            self.assertIsInstance(content, str)
+            self.assertIn("帮我修这个重叠", content)
+            self.assertIn("截图显示标题叠在正文上", content)
+        finally:
+            del spring._vision_describe_one
+
+    def test_prepass_images_cache_avoids_repeat_vision_call(self):
+        """同一张图片只理解一次，后续命中缓存。"""
+        spring.VISION_CACHE.clear()
+        calls = []
+        def fake(u, h):
+            calls.append(u)
+            return "描述"
+        spring._vision_describe_one = fake
+        try:
+            j = {"input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,SAME"},
+            ]}]}
+            spring.prepass_images(j, {})
+            self.assertEqual(len(calls), 1)  # 第一次理解
+            spring.prepass_images(j, {})
+            self.assertEqual(len(calls), 1)  # 第二次图片已变文本，不再调用
+            # 缓存命中场景：新消息里放同一张图，直接走缓存不重复理解
+            j2 = {"input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_image", "image_url": "data:image/png;base64,SAME"},
+            ]}]}
+            spring.prepass_images(j2, {})
+            self.assertEqual(len(calls), 1)
+        finally:
+            del spring._vision_describe_one
+
+    def test_rewrite_request_stays_responses_for_sanitized_input(self):
+        """清洗后的纯文本 input 保持 Responses 直连，不切 chat。"""
         body = json.dumps({
             "model": "m", "stream": True,
             "input": [{"type": "message", "role": "user", "content": [
                 {"type": "input_text", "text": "看图"},
-                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
             ]}],
         }).encode()
         new, _, changed, chat_mode = spring.rewrite_request(body, spring.DEFAULT_MODEL)
-        self.assertTrue(changed)
-        self.assertTrue(chat_mode)
-        chat = json.loads(new)
-        parts = chat["messages"][-1]["content"]
-        self.assertEqual([p["type"] for p in parts], ["text", "image_url"])
-        self.assertEqual(parts[1]["image_url"]["url"], "data:image/png;base64,AAAA")
+        self.assertFalse(chat_mode)
+        self.assertEqual(json.loads(new)["input"][0]["content"], "看图")
 
     def test_convert_to_chat_keeps_reasoning_chain(self):
+        """底层函数仍能把 reasoning item 转成 reasoning_content（回滚开关用）。"""
         chat = spring.convert_to_chat({
             "model": "m",
             "input": [
@@ -127,6 +190,53 @@ class ProtocolTests(unittest.TestCase):
             ],
         })
         self.assertEqual(chat["messages"][0]["reasoning_content"], "先想一步")
+
+    def test_image_bridge_drops_reasoning_by_default(self):
+        """图片桥默认丢弃历史推理块（防"承诺不执行"复读），但保留图片与工具。"""
+        from unittest.mock import patch
+        body = json.dumps({
+            "model": "m", "stream": True,
+            "tools": [{"type": "function", "function": {"name": "exec", "parameters": {}}}],
+            "input": [
+                {"type": "reasoning", "summary": [
+                    {"type": "summary_text", "text": "我要去定位代码（未执行）"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "看图"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                ]},
+            ],
+        }).encode()
+        with patch.object(spring, "KEEP_BRIDGE_REASONING", False):
+            new, _, _, chat_mode = spring.rewrite_request(body, spring.DEFAULT_MODEL)
+        self.assertTrue(chat_mode)
+        chat = json.loads(new)
+        # 推理块已丢弃：没有任何消息带 reasoning_content
+        self.assertFalse(any(m.get("reasoning_content") for m in chat["messages"]))
+        # 图片与工具仍在
+        parts = chat["messages"][-1]["content"]
+        self.assertIn("image_url", [p["type"] for p in parts])
+        self.assertIn("exec", [t["function"]["name"] for t in chat["tools"]])
+
+    def test_image_bridge_keeps_reasoning_when_opted_in(self):
+        """回滚开关打开时，图片桥恢复保留 reasoning_content。"""
+        from unittest.mock import patch
+        body = json.dumps({
+            "model": "m", "stream": True,
+            "input": [
+                {"type": "reasoning", "summary": [{"type": "summary_text", "text": "先想一步"}]},
+                {"type": "message", "role": "assistant",
+                 "content": [{"type": "output_text", "text": "上一步的回复"}]},
+                {"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "看图"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                ]},
+            ],
+        }).encode()
+        with patch.object(spring, "KEEP_BRIDGE_REASONING", True):
+            new, _, _, chat_mode = spring.rewrite_request(body, spring.DEFAULT_MODEL)
+        self.assertTrue(chat_mode)
+        chat = json.loads(new)
+        self.assertTrue(any(m.get("reasoning_content") for m in chat["messages"]))
 
     def test_restore_namespace_calls(self):
         payload = {"type": "response.output_item.added",
@@ -151,7 +261,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(out["stream"])
 
     def test_version_matches_changelog(self):
-        self.assertEqual(spring.__version__, "0.3.0")
+        self.assertEqual(spring.__version__, "0.4.0")
 
 
 class StreamTests(unittest.TestCase):
