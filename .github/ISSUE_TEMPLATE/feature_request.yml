@@ -1,0 +1,24 @@
+name: 功能建议
+description: 新上游兼容、配置项、文档改进
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: 你想解决什么问题
+      placeholder: 例如：让上游 X 的 namespace 工具不再 400
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: 你建议怎么做
+      placeholder: 涉及哪些函数、预期请求/响应形态
+  - type: checkboxes
+    id: checks
+    attributes:
+      label: 确认
+      options:
+        - label: 我愿意提交 PR
+          required: false

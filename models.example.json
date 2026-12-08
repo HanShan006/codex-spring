@@ -1,0 +1,39 @@
+{
+  "_comment": "Codex 模型目录示例 —— 复制到 ~/.codex/models.json 后按需修改。字段抄自 Codex 0.174 内置目录，缺失必填字段会被 Codex 拒绝。",
+  "_tip": "base_instructions 这里给了极简占位。生产用法建议从 Codex 内置目录拷贝完整版本（在 Codex 安装目录搜索 You are Codex 或 model_catalog），否则模型的系统人格会退化。",
+  "models": [
+    {
+      "slug": "your-model-flash",
+      "display_name": "Your Model Flash",
+      "description": "Fast agentic model via codex-spring. Adjust context_window to your upstream.",
+      "visibility": "list",
+      "supported_in_api": true,
+      "priority": 1,
+      "input_modalities": ["text", "image"],
+      "output_modalities": ["text"],
+      "context_window": 512000,
+      "max_output_tokens": 65536,
+      "default_reasoning_level": "medium",
+      "supported_reasoning_levels": [
+        { "effort": "low", "description": "Fast responses" },
+        { "effort": "medium", "description": "Balanced speed and reasoning" },
+        { "effort": "high", "description": "Deeper reasoning" }
+      ],
+      "shell_type": "unified_exec",
+      "supports_search_tool": false,
+      "supports_reasoning_summaries": false,
+      "supports_parallel_tool_calls": true,
+      "support_verbosity": false,
+      "experimental_supported_tools": [],
+      "truncation_policy": { "mode": "tokens", "limit": 10000 },
+      "base_instructions": "You are Codex, a coding agent. You and the user share one workspace; collaborate until their goal is genuinely handled. Replace this with the full catalog prompt for production use.",
+      "multi_agent_version": null,
+      "use_responses_lite": false,
+      "upgrade": null,
+      "availability_nux": null,
+
+      "auto_compact_token_limit": 120000,
+      "effective_context_window_percent": 90
+    }
+  ]
+}

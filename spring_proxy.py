@@ -1,0 +1,1305 @@
+#!/usr/bin/env python3
+"""
+codex-spring —— 让 Codex 桌面端用上任意 OpenAI 兼容模型的轻量协议桥
+
+背景：ChatGPT 桌面端内置的 Codex 只允许配置自定义 base_url，且发出的请求带有一批
+新版 Responses API 特性（namespace 工具、additional_tools、数组化 output、reasoning
+回传、图片 input）。多数第三方 OpenAI 兼容端点要么只实现 Chat Completions，要么对
+这些新字段校验很严，直接对接会各种 400。本代理在本地把这些差异抹平。
+
+它是「一个客户端对一个上游」的专用桥，不是通用网关。若你需要 N×M 的供应商路由、
+计费、虚拟 key、管理面板，请用 LiteLLM：https://github.com/BerriAI/litellm
+
+已验证兼容：Agnes（apihub.agnes-ai.com）。其他 OpenAI 兼容上游理论可用，按实际
+响应微调 SUPPORTED_TOOL_TYPES / 映射规则即可。
+
+零依赖：只用 Python 标准库。
+
+用法:
+    python3 spring_proxy.py --upstream https://your-api.example.com \
+        --port 15721 --model your-model-name
+环境变量等价：CODEX_SPRING_UPSTREAM / CODEX_SPRING_MODEL / CODEX_SPRING_PORT
+"""
+
+import argparse
+import json
+import os
+import random
+import re
+import ssl
+import sys
+import threading
+import time
+import urllib.error
+import urllib.request
+from email.utils import parsedate_to_datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+
+__version__ = "0.3.0"
+
+UPSTREAM = os.environ.get("CODEX_SPRING_UPSTREAM", "https://apihub.agnes-ai.com").rstrip("/")
+DEFAULT_MODEL = os.environ.get("CODEX_SPRING_MODEL", "agnes-3.0-flash")
+DEFAULT_PORT = int(os.environ.get("CODEX_SPRING_PORT", "15721"))
+
+# Codex 桌面端内置的模型名 -> 上游实际模型名。
+# 未命中的名字一律映射为 DEFAULT_MODEL；如需多个模型各自透传，在 config 端改用
+# 上游真实模型名并在 models.json 声明即可（map_model 对 --model 同名者直接放行）。
+MODEL_ALIASES = {}
+
+# Agnes 认识的工具类型
+SUPPORTED_TOOL_TYPES = {"function", "web_search_preview", "code_interpreter", "mcp"}
+
+# ---- 空回合防护 ----
+# 注入到 instructions 的回合规则（防：从源头减少空回合）
+TURN_RULE = ("\n\n[回合规则] 每个回合结束时，必须么已调用工具、要么已向用户输出实质内容"
+             "（进展、结果或下一步）。严禁输出空消息、或只说一句过渡语就结束回合；"
+             "任务未完成时继续调用工具。")
+TURN_RULE_MARK = "[回合规则]"
+
+# 自动续跑时追加的用户消息（治：空响应被丢弃后带着它重发）
+NUDGE_MSG = ("[系统提示] 你上一轮没有输出任何内容就结束了回合。请继续执行当前任务："
+             "要么调用工具继续工作，要么向用户简要汇报当前进展与下一步。")
+# 第二种卡住形态：模型没空输出，而是写了一整段交接摘要/计划后收工（真实案例：
+# 1870 token 的 CONTEXT CHECKPOINT + 6 步执行计划，finish_reason=stop，零工具调用）。
+PLAN_NUDGE_MSG = ("[系统提示] 你上一轮只输出了交接摘要或执行计划，没有调用任何工具。"
+                  "请立即开始执行：直接调用工具完成计划中的第一步，不要再复述计划或摘要。")
+AUTO_CONTINUE_MAX = 2  # 单个客户端请求最多自动续跑次数（空回合与计划回合共享）
+
+# 需要改名映射的工具类型: codex 名 -> agnes 认的 名
+TOOL_TYPE_RENAMES = {
+    "web_search": "web_search_preview",
+    "web_search_preview": "web_search_preview",
+    "web_search_2025_08_26": "web_search_preview",
+}
+
+_lock = threading.Lock()
+_stats = {"requests": 0, "mapped_models": 0, "flattened_tools": 0, "errors": 0}
+
+# 速率控制：避免触发上游 429。新变量名 CODEX_SPRING_* 优先，旧名 AGNES_* 保留兼容
+def _env(new, old, default):
+    return os.environ.get(new, os.environ.get(old, default))
+
+RATE_MIN_INTERVAL = float(_env("CODEX_SPRING_MIN_INTERVAL", "AGNES_MIN_INTERVAL", "1.5"))
+RATE_MAX_CONCURRENT = int(_env("CODEX_SPRING_MAX_CONCURRENT", "AGNES_MAX_CONCURRENT", "2"))
+RATE_MAX_RETRIES = int(_env("CODEX_SPRING_RETRIES", "AGNES_RETRIES", "6"))
+
+_rate_lock = threading.Lock()
+_rate_last = [0.0]
+_rate_slots = threading.BoundedSemaphore(RATE_MAX_CONCURRENT)
+
+# 全局冷却（借鉴 litellm 的 provider cooldown）：一旦撞 429，所有并发请求
+# 一齐暂停到冷却期结束，避免重试风暴轮流撞限流。
+_cooldown_until = [0.0]
+
+
+def _parse_retry_after(v):
+    """Retry-After 双格式解析：秒数或 HTTP-date（litellm 同款行为）。"""
+    if not v:
+        return None
+    v = str(v).strip()
+    if v.isdigit():
+        return float(v)
+    try:
+        dt = parsedate_to_datetime(v)
+        return max(0.0, dt.timestamp() - time.time())
+    except Exception:
+        return None
+
+
+def _rate_acquire():
+    """取一个并发槽位，并保证与上一次请求间隔 >= RATE_MIN_INTERVAL。"""
+    _rate_slots.acquire()
+    while True:
+        with _rate_lock:
+            wait = RATE_MIN_INTERVAL - (time.monotonic() - _rate_last[0])
+            cd = _cooldown_until[0] - time.monotonic()
+            if cd > 0:
+                wait = max(wait, cd)
+            if wait <= 0:
+                _rate_last[0] = time.monotonic()
+                return
+        time.sleep(min(wait, 0.5))
+
+
+def _rate_release():
+    _rate_slots.release()
+
+
+def _open_with_ratelimit(req, what):
+    """带限速与 429/5xx 退避重试的上游请求。
+
+    重试发生在代理层，Codex 完全无感，不消耗它的 retry 预算；
+    优先遵守 Retry-After 头，否则指数退避 2s→4s→8s…上限 30s。
+    """
+    backoff = 2.0
+    last_err = None
+    for attempt in range(1, RATE_MAX_RETRIES + 1):
+        _rate_acquire()
+        try:
+            return urllib.request.urlopen(req, timeout=300)
+        except urllib.error.HTTPError as e:
+            last_err = e
+            body = b""
+            try:
+                body = e.read()
+            except Exception:
+                pass
+            e._agnes_body = body  # 供调用方返回错误体
+            retryable = e.code == 429 or e.code >= 500
+            if not retryable:
+                raise
+            ra = e.headers.get("Retry-After") if e.headers else None
+            delay = _parse_retry_after(ra)
+            if delay is None:
+                # 指数退避 + 随机抖动（litellm 同款），防止多线程重试同步撞车
+                delay = backoff * (1.0 + random.uniform(0, 0.25))
+            delay = max(0.5, min(delay, 30.0))
+            if e.code == 429:
+                # 全局冷却：并发中的其它请求也一并暂停（litellm cooldown）
+                with _rate_lock:
+                    _cooldown_until[0] = time.monotonic() + delay
+                log("429 -> global cooldown %.1fs" % delay)
+            log("%s -> HTTP %d (retry %d/%d in %.1fs)" % (what, e.code, attempt, RATE_MAX_RETRIES, delay))
+        except urllib.error.URLError as e:
+            last_err = e
+            delay = backoff
+            log("%s -> network error: %r (retry %d/%d in %.1fs)" % (what, e.reason if hasattr(e, "reason") else e, attempt, RATE_MAX_RETRIES, delay))
+        finally:
+            _rate_release()
+        time.sleep(delay)
+        backoff = min(backoff * 2, 30.0)
+    raise last_err
+
+
+def log(msg):
+    sys.stderr.write("[codex-spring] %s\n" % msg)
+    sys.stderr.flush()
+
+
+def map_model(name):
+    """把 Codex 发出的模型名映射为上游实际模型名。"""
+    if not name:
+        return DEFAULT_MODEL
+    if name == DEFAULT_MODEL:
+        return name  # config 里已用上游真实名，直接放行
+    if name in MODEL_ALIASES:
+        return MODEL_ALIASES[name]
+    return DEFAULT_MODEL
+
+
+def flatten_tools(tools):
+    """
+    把 namespace 工具展平成独立 function 工具。
+
+    namespace 形态:  {"type":"namespace","name":"ns","tools":[{type:function,name:sub,...}]}
+    展平后:         {"type":"function","name":"ns__sub", ...}
+
+    返回 (新工具列表, namespace 展开表)
+    展开表: {"ns__sub": "ns"} 用于把响应里的 tool_call 还原回 namespace
+    """
+    if not tools:
+        return tools, {}
+
+    out = []
+    ns_map = {}
+    for t in tools:
+        if not isinstance(t, dict):
+            continue
+        ttype = t.get("type")
+        if ttype == "namespace":
+            ns_name = t.get("name", "ns")
+            for sub in (t.get("tools") or []):
+                if not isinstance(sub, dict):
+                    continue
+                stype = sub.get("type")
+                if stype != "function":
+                    # 非 function 的子工具 Agnes 不认，跳过
+                    continue
+                sub_name = sub.get("name", "")
+                if not sub_name:
+                    continue
+                flat_name = "%s__%s" % (ns_name, sub_name)
+                flat = dict(sub)
+                flat["type"] = "function"
+                flat["name"] = flat_name
+                flat["description"] = "[%s] %s" % (
+                    t.get("description", ns_name),
+                    sub.get("description", ""),
+                )
+                out.append(flat)
+                ns_map[flat_name] = ns_name
+        elif ttype in TOOL_TYPE_RENAMES:
+            # Codex 用 web_search，Agnes 只认 web_search_preview
+            ft = dict(t)
+            ft["type"] = TOOL_TYPE_RENAMES[ttype]
+            out.append(ft)
+        elif ttype in SUPPORTED_TOOL_TYPES:
+            out.append(t)
+        else:
+            # 其它未知类型，尝试降级为 function；不行就丢弃
+            if t.get("name") and t.get("description"):
+                ft = dict(t)
+                ft["type"] = "function"
+                ft["description"] = t.get("description", "")
+                out.append(ft)
+            else:
+                out.append(t)
+    return out, ns_map
+
+
+def restore_namespace_calls(payload, ns_map):
+    """
+    模型返回的 tool_call 可能是展平后的名字 "ns__sub"，
+    还原成 Codex 认识的 {"type":"namespace","name":"ns","tool_name":"sub"} 形式。
+    """
+    if not isinstance(payload, dict):
+        return payload
+
+    def fix_item(item):
+        if not isinstance(item, dict):
+            return
+        if item.get("type") == "function_call":
+            name = item.get("name") or ""
+            if name in ns_map:
+                item["type"] = "namespace"
+                item["name"] = ns_map[name]
+                item["tool_name"] = name.split("__", 1)[1]
+
+    for item in payload.get("output") or []:
+        fix_item(item)
+
+    # 流式事件里的 response.output_item.added
+    ev_type = payload.get("type") or ""
+    if ev_type.endswith("output_item.added") or ev_type.endswith("output_item.done"):
+        item = payload.get("item")
+        if isinstance(item, dict):
+            fix_item(item)
+
+    # 流式增量里的 function_call_arguments.delta / .done
+    if ev_type.endswith("function_call_arguments.delta") or ev_type.endswith("function_call_arguments.done"):
+        name = payload.get("name") or ""
+        if name in ns_map:
+            payload["type"] = payload["type"].replace("function_call_arguments", "namespace_call_arguments")
+            payload["name"] = ns_map[name]
+            payload["tool_name"] = name.split("__", 1)[1]
+
+    return payload
+
+
+def sanitize_input(payload, keep_images=False):
+    """
+    清洗 Responses 请求的 input 数组，让 Codex 新版形态兼容 Agnes：
+
+    1. additional_tools item：提取内嵌工具定义合并到顶层 tools（Codex 新版特性）。
+    2. function_call_output.output 为对象数组时（Codex 0.174 新形态
+       [{"type":"output_text","text":"..."}]）拼接成纯字符串（Agnes 只认字符串）。
+    3. message.content 数组归一化为纯字符串：只保留文本 part，
+       图片等非文本 part 替换为占位符（Agnes 的 Responses->Chat 转换器
+       遇到 input_image 会产出 type:'unknown' part 而 400）。
+    4. 删除 Agnes 不认的 input item 类型：
+       - reasoning 回传块（Agnes 转成 thinking part 后触发
+         validate_thinking_parts_role 的 role 校验 400）；
+       - 白名单外的其它类型一律剥掉。
+    返回 (是否改动, 清洗明细, 提取出的工具列表)
+    """
+    items = payload.get("input")
+    if not isinstance(items, list):
+        return False, [], []
+
+    ALLOWED = {"message", "function_call", "function_call_output"}
+    changed = False
+    notes = []
+    extracted = []
+    kept = []
+
+    def flatten_output(v):
+        """把 output 字段归一化为字符串。"""
+        if isinstance(v, str):
+            return v
+        if isinstance(v, list):
+            parts = []
+            for seg in v:
+                if isinstance(seg, dict):
+                    t = seg.get("type", "")
+                    if t in ("output_text", "input_text", "text", "summary_text"):
+                        parts.append(seg.get("text") or "")
+                    elif t == "refusal":
+                        parts.append(seg.get("refusal") or "")
+                    elif t in ("output_image", "input_image"):
+                        parts.append("[image omitted]")
+                    else:
+                        parts.append(json.dumps(seg, ensure_ascii=False))
+                else:
+                    parts.append(str(seg))
+            return "".join(parts)
+        if isinstance(v, dict):
+            return flatten_output([v])
+        return "" if v is None else str(v)
+
+    for it in items:
+        if not isinstance(it, dict):
+            changed = True
+            notes.append("dropped non-dict item")
+            continue
+        itype = it.get("type")
+        if keep_images and itype == "reasoning":
+            # 桥接模式：reasoning 放行，由 convert_to_chat 转成 reasoning_content
+            # （直通模式必须剥掉，/v1/responses 不认 reasoning item）
+            kept.append(it)
+            continue
+        if itype == "additional_tools":
+            # Codex 新版把工具定义内嵌在 input 里，提取合并到顶层 tools
+            for key in ("tools", "additional_tools"):
+                v = it.get(key)
+                if isinstance(v, list) and v:
+                    extracted.extend(x for x in v if isinstance(x, dict))
+            changed = True
+            notes.append("extracted %d tools from additional_tools" % len(extracted))
+            continue
+        if itype not in ALLOWED:
+            changed = True
+            notes.append("dropped item type=%r" % itype)
+            continue
+        if itype == "function_call_output":
+            new_out = flatten_output(it.get("output"))
+            if new_out != it.get("output"):
+                it = dict(it)
+                it["output"] = new_out
+                changed = True
+                notes.append("flattened function_call_output(%s)" % it.get("call_id"))
+        if itype == "message" and isinstance(it.get("content"), list) and not keep_images:
+            parts, imgs = [], 0
+            for seg in it["content"]:
+                if isinstance(seg, str):
+                    parts.append(seg)
+                    continue
+                if not isinstance(seg, dict):
+                    continue
+                t = seg.get("type", "")
+                if t in ("input_text", "output_text", "text", "summary_text"):
+                    parts.append(seg.get("text") or "")
+                elif t == "refusal":
+                    parts.append(seg.get("refusal") or "")
+                elif t in ("input_image", "output_image", "image_url"):
+                    imgs += 1
+                # 其余 part 类型丢弃
+            if imgs:
+                parts.append("[用户消息中包含 %d 张图片，已省略]" % imgs)
+            new_content = "".join(parts)
+            if new_content != it.get("content"):
+                it = dict(it)
+                it["content"] = new_content
+                changed = True
+                note = "flattened message.content"
+                if imgs:
+                    note += " (%d image dropped)" % imgs
+                notes.append(note)
+        kept.append(it)
+
+    if changed:
+        payload["input"] = kept
+    return changed, notes, extracted
+
+
+def rewrite_request(body_bytes, default_model):
+    """改写请求体：模型名映射 + namespace 工具展平 + input 清洗。
+    返回 (新body, ns_map, 是否改写, 是否需走 chat 协议桥)。"""
+    try:
+        j = json.loads(body_bytes)
+    except Exception:
+        return body_bytes, {}, False, False
+    if not isinstance(j, dict):
+        return body_bytes, {}, False, False
+
+    chat_mode = responses_input_has_image(j)
+    changed = False
+    ns_map = {}
+
+    old_model = j.get("model")
+    new_model = map_model(old_model)
+    if new_model != old_model:
+        j["model"] = new_model
+        changed = True
+        with _lock:
+            _stats["mapped_models"] += 1
+
+    # 注入回合规则，防止模型输出空消息就收工（直通与桥接都生效）
+    instr = j.get("instructions")
+    if isinstance(instr, str) and TURN_RULE_MARK not in instr:
+        j["instructions"] = instr + TURN_RULE
+        changed = True
+        with _lock:
+            _stats["turn_rule_injected"] = _stats.get("turn_rule_injected", 0) + 1
+
+    input_changed, notes, extracted = sanitize_input(j, keep_images=chat_mode)
+    if input_changed:
+        changed = True
+
+    # 合并 input 内嵌工具到顶层 tools
+    tools = j.get("tools")
+    tools = tools if isinstance(tools, list) else []
+    if extracted:
+        tools = tools + extracted
+        changed = True
+
+    # namespace 展平（合并后统一处理）
+    if tools:
+        new_tools, ns_map = flatten_tools(tools)
+        if ns_map:
+            with _lock:
+                _stats["flattened_tools"] += 1
+            changed = True
+        j["tools"] = new_tools
+    else:
+        # tools 为空/缺失：Agnes 要求此时不得携带 tool_choice
+        if j.pop("tool_choice", None) is not None:
+            changed = True
+            notes.append("dropped tool_choice (empty tools)")
+        if not tools and "tools" not in j:
+            pass  # 原请求就没有 tools 字段，保持原样
+        else:
+            j["tools"] = []
+
+    if input_changed or notes:
+        with _lock:
+            _stats["inputs_sanitized"] = _stats.get("inputs_sanitized", 0) + 1
+        log("input sanitized: %s" % "; ".join(notes[:6]))
+
+    if chat_mode:
+        with _lock:
+            _stats["chat_bridged"] = _stats.get("chat_bridged", 0) + 1
+        return json.dumps(convert_to_chat(j), ensure_ascii=False).encode("utf-8"), ns_map, True, True
+    if not changed:
+        return body_bytes, {}, False, False
+    return json.dumps(j, ensure_ascii=False).encode("utf-8"), ns_map, True, False
+
+
+def responses_input_has_image(j):
+    """input 里是否带图片 part（Agnes 只有 chat/completions 收图片）。"""
+    items = j.get("input")
+    if not isinstance(items, list):
+        return False
+    for it in items:
+        if not isinstance(it, dict) or it.get("type") != "message":
+            continue
+        c = it.get("content")
+        if isinstance(c, list):
+            for seg in c:
+                if isinstance(seg, dict) and seg.get("type") in (
+                        "input_image", "output_image", "image_url"):
+                    return True
+    return False
+
+
+def convert_to_chat(j):
+    """
+    Responses 请求 -> Chat Completions 请求。
+
+    Agnes 的 /v1/responses 不收图片（Responses 字段表只有 model/input/
+    max_output_tokens），图片只支持 /v1/chat/completions 的 image_url 块。
+    检测到图片时整体切换协议；响应侧由 _bridge_chat 把 Chat SSE 转回
+    Responses SSE。
+    """
+    msgs = []
+    instr = j.get("instructions")
+    if isinstance(instr, str) and instr:
+        msgs.append({"role": "system", "content": instr})
+
+    pending = []
+    pending_reasoning = []
+
+    def flush():
+        if pending:
+            m = {"role": "assistant", "content": "", "tool_calls": list(pending)}
+            if pending_reasoning:
+                # Agnes chat 收 DeepSeek 风格的 reasoning_content（已实测接受）。
+                # 保留推理链是 flash 模型在长任务里"持续干下去"的关键。
+                m["reasoning_content"] = "\n".join(pending_reasoning)
+                del pending_reasoning[:]
+            msgs.append(m)
+            del pending[:]
+
+    items = j.get("input")
+    if isinstance(items, str):
+        msgs.append({"role": "user", "content": items})
+    elif isinstance(items, list):
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            t = it.get("type")
+            if t == "reasoning":
+                # Codex 回传的推理块 -> reasoning_content，挂到紧随其后的
+                # assistant 消息（tool_calls 或文本）上，保住任务连续性。
+                texts = []
+                for seg in (it.get("summary") or []):
+                    if isinstance(seg, dict) and seg.get("text"):
+                        texts.append(seg["text"])
+                rc = it.get("content")
+                if isinstance(rc, list):
+                    for seg in rc:
+                        if isinstance(seg, dict) and seg.get("text") and seg.get("type") in (
+                                "reasoning_text", "text", "output_text"):
+                            texts.append(seg["text"])
+                if texts:
+                    pending_reasoning.extend(texts)
+                continue
+            if t == "message":
+                flush()
+                role = it.get("role", "user")
+                crole = "system" if role in ("system", "developer") else (
+                    "assistant" if role == "assistant" else "user")
+                content = it.get("content")
+                parts = []
+                if isinstance(content, str):
+                    parts.append({"type": "text", "text": content})
+                elif isinstance(content, list):
+                    for seg in content:
+                        if isinstance(seg, str):
+                            parts.append({"type": "text", "text": seg})
+                            continue
+                        if not isinstance(seg, dict):
+                            continue
+                        st = seg.get("type")
+                        if st in ("input_text", "output_text", "text", "summary_text"):
+                            parts.append({"type": "text", "text": seg.get("text") or ""})
+                        elif st == "refusal":
+                            parts.append({"type": "text", "text": seg.get("refusal") or ""})
+                        elif st in ("input_image", "output_image", "image_url"):
+                            url = seg.get("image_url")
+                            if isinstance(url, dict):
+                                url = url.get("url")
+                            if not url:
+                                url = seg.get("url")
+                            if url:
+                                parts.append({"type": "image_url", "image_url": {"url": url}})
+                        # 其余 part 丢弃
+                msgs.append({"role": crole, "content": parts})
+                if crole == "assistant" and pending_reasoning:
+                    msgs[-1]["reasoning_content"] = "\n".join(pending_reasoning)
+                    del pending_reasoning[:]
+            elif t == "function_call":
+                pending.append({
+                    "id": it.get("call_id") or ("call_%d" % len(pending)),
+                    "type": "function",
+                    "function": {"name": it.get("name") or "",
+                                 "arguments": it.get("arguments") or "{}"},
+                })
+            elif t == "function_call_output":
+                flush()
+                out = it.get("output")
+                if isinstance(out, list):
+                    segs = []
+                    for seg in out:
+                        if isinstance(seg, dict):
+                            if seg.get("type") in ("output_text", "input_text", "text"):
+                                segs.append(seg.get("text") or "")
+                            elif seg.get("type") == "refusal":
+                                segs.append(seg.get("refusal") or "")
+                        else:
+                            segs.append(str(seg))
+                    out = "".join(segs)
+                if not isinstance(out, str):
+                    out = "" if out is None else str(out)
+                msgs.append({"role": "tool", "tool_call_id": it.get("call_id"), "content": out})
+            # reasoning / additional_tools / 其它类型：跳过
+    flush()
+
+    chat = {"model": j.get("model"), "messages": msgs, "stream": True}
+    if j.get("max_output_tokens"):
+        chat["max_tokens"] = j["max_output_tokens"]
+    for k in ("temperature", "top_p"):
+        if k in j:
+            chat[k] = j[k]
+
+    ctools = []
+    for t in j.get("tools") or []:
+        if not isinstance(t, dict) or t.get("type") != "function":
+            continue  # chat 端点只认 function 工具
+        if isinstance(t.get("function"), dict):
+            ctools.append(t)
+        else:
+            f = {k: t[k] for k in ("name", "description", "parameters") if k in t}
+            ctools.append({"type": "function", "function": f})
+    if ctools:
+        chat["tools"] = ctools
+        tc = j.get("tool_choice")
+        if tc:
+            if isinstance(tc, dict) and tc.get("type") == "function" and "name" in tc:
+                tc = {"type": "function", "function": {"name": tc["name"]}}
+            chat["tool_choice"] = tc
+    return chat
+
+
+BRIDGE_DUMP = os.environ.get("CODEX_SPRING_DEBUG_LOG", "")
+
+
+def _dump_bridge(label, obj):
+    """桥接调试: 完整记录转写事件与上游原始输出（未配置路径时为 no-op）。"""
+    if not BRIDGE_DUMP:
+        return
+    try:
+        with open(BRIDGE_DUMP, "a") as f:
+            f.write("[%s] %s\n" % (label, obj if isinstance(obj, str) else json.dumps(obj, ensure_ascii=False)))
+    except Exception:
+        pass
+
+
+def _is_plan_only(text, has_tool_calls):
+    """识别「只写计划/交接摘要就收工」的回合（有实质文本但零工具调用）。
+
+    只在强特征下触发，避免误伤正常的长篇问答：
+      - 显式 CONTEXT CHECKPOINT 摘要；
+      - 长文本 + 明确的「执行计划/下一步」章节标记。
+    """
+    if has_tool_calls or not text:
+        return False
+    t = text.strip()
+    if len(t) < 800:
+        return False
+    upper = t.upper()
+    if "CONTEXT CHECKPOINT" in upper:
+        return True
+    plan_marks = ("## 下一步执行顺序", "## 下一步", "## NEXT STEPS", "## EXECUTION",
+                  "- [ ]", "执行计划", "## TODO")
+    return len(t) >= 1200 and sum(m in t or m in upper for m in plan_marks) >= 2
+
+
+def _remap_sse_ids(raw, tag):
+    """续跑的第二段流重新编号 item id，避免与第一段流撞 id。"""
+    if not tag:
+        return raw
+    return re.sub(rb'("(?:item_id|id)"\s*:\s*")((?:msg|fc)_[0-9]+)(")',
+                  lambda m: m.group(1) + tag.encode() + m.group(2) + m.group(3), raw)
+
+
+def _build_nudged_body(body_bytes, nudge_msg=None):
+    """给原请求追加一条续跑指令消息，返回新 body；解析失败返回 None。"""
+    try:
+        j = json.loads(body_bytes)
+    except Exception:
+        return None
+    if not isinstance(j, dict):
+        return None
+    nudge = {"type": "message", "role": "user", "content": nudge_msg or NUDGE_MSG}
+    inp = j.get("input")
+    if isinstance(inp, str):
+        j["input"] = [{"type": "message", "role": "user", "content": inp}, nudge]
+    elif isinstance(inp, list):
+        j["input"] = inp + [nudge]
+    else:
+        return None
+    j["stream"] = True
+    return json.dumps(j, ensure_ascii=False).encode("utf-8")
+
+
+def _build_nudged_chat_body(chat_body, nudge_msg=None):
+    """给 Chat 请求追加一条续跑指令消息，返回新 body；解析失败返回 None。"""
+    try:
+        j = json.loads(chat_body)
+    except Exception:
+        return None
+    msgs = j.get("messages")
+    if not isinstance(msgs, list):
+        return None
+    msgs.append({"role": "user", "content": nudge_msg or NUDGE_MSG})
+    return json.dumps(j, ensure_ascii=False).encode("utf-8")
+
+
+class Handler(BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    server_version = "CodexSpring/1.0"
+
+    def log_message(self, fmt, *args):
+        pass
+
+    def _relay(self, method):
+        length = int(self.headers.get("Content-Length") or 0)
+        body = self.rfile.read(length) if length else b""
+
+        headers = {
+            k: v for k, v in self.headers.items()
+            if k.lower() not in ("host", "content-length", "accept-encoding")
+        }
+
+        ns_map = {}
+        is_stream = False
+        chat_mode = False
+        if body:
+            body, ns_map, changed, chat_mode = rewrite_request(body, DEFAULT_MODEL)
+            try:
+                is_stream = bool(json.loads(body).get("stream"))
+            except Exception:
+                is_stream = False
+            if changed:
+                headers["Content-Length"] = str(len(body))
+                headers.pop("Accept-Encoding", None)
+                headers.pop("accept-encoding", None)
+
+        # ---- 带图片：Responses -> Chat Completions 协议桥 ----
+        if chat_mode:
+            log("chat bridge start %s (%d bytes)" % (self.path, len(body)))
+            _dump_bridge("=== bridge start ===", "body %d bytes" % len(body))
+            self._bridge_chat(body, headers, ns_map)
+            return
+
+        req = urllib.request.Request(
+            UPSTREAM + self.path, data=body if body else None, method=method, headers=headers
+        )
+
+        t0 = time.monotonic()
+        try:
+            resp = _open_with_ratelimit(req, "upstream %s" % self.path)
+        except urllib.error.HTTPError as e:
+            data = getattr(e, "_agnes_body", b"") or e.read()
+            with _lock:
+                _stats["errors"] += 1
+            log("upstream %s -> %s: %s" % (self.path, e.code, data[:400].decode("utf-8", "replace")))
+            self.send_response(e.code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        except Exception as e:
+            with _lock:
+                _stats["errors"] += 1
+            log("upstream error %s: %r" % (self.path, e))
+            data = json.dumps({"error": {"message": "codex-spring upstream error: %r" % (e,),
+                                         "type": "proxy_error"}}).encode("utf-8")
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        ctype = resp.headers.get("Content-Type", "application/json")
+        chunked = "chunked" in (resp.headers.get("Transfer-Encoding") or "").lower()
+
+        # ---- 流式响应：产出检测 + 自动续跑 + namespace 还原 ----
+        if is_stream or "text/event-stream" in ctype:
+            log("upstream %s 200 (direct, %.1fs)" % (self.path, time.monotonic() - t0))
+            self.send_response(resp.status)
+            self.send_header("Content-Type", ctype or "text/event-stream")
+            self.send_header("Cache-Control", "no-cache")
+            self.send_header("Connection", "close")
+            self.end_headers()
+            self.close_connection = True
+            self._relay_stream(resp, body, headers, ns_map, t0, AUTO_CONTINUE_MAX)
+            with _lock:
+                _stats["requests"] += 1
+            return
+
+        # ---- 非流式响应 ----
+        data = resp.read()
+        code = resp.status
+        resp.close()
+
+        if ns_map and data[:1] == b"{":
+            try:
+                j = json.loads(data)
+                j = restore_namespace_calls(j, ns_map)
+                data = json.dumps(j, ensure_ascii=False).encode("utf-8")
+            except Exception:
+                pass
+
+        self.send_response(code)
+        self.send_header("Content-Type", ctype)
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+        with _lock:
+            _stats["requests"] += 1
+
+    def _send_fail_event(self, code, message):
+        """合成 response.failed SSE 事件（对齐 litellm 错误规范化）。"""
+        try:
+            fail_ev = {
+                "type": "response.failed",
+                "response": {
+                    "id": "resp_upstream_%d" % threading.get_ident(),
+                    "status": "failed",
+                    "error": {"code": code, "message": message},
+                },
+            }
+            self.wfile.write(b"data: " + json.dumps(fail_ev, ensure_ascii=False).encode("utf-8") + b"\n\n")
+            self.wfile.flush()
+        except Exception:
+            pass
+
+    @staticmethod
+    def _sse_json(raw):
+        """从 SSE 事件块提取 data: JSON；无/坏 data 返回 None。"""
+        for line in raw.split(b"\n"):
+            if line.startswith(b"data: ") and not line.startswith(b"data: [DONE]"):
+                try:
+                    return json.loads(line[6:])
+                except Exception:
+                    return None
+        return None
+
+    @staticmethod
+    def _is_output_event(ev):
+        """该事件是否代表模型实际产出。
+
+        注意：纯空白文本不算产出——真实案例里模型"空回合"输出的就是
+        一段 \\n\\n，必须识别为空，否则防护失效。
+        """
+        if not isinstance(ev, dict):
+            return False
+        t = ev.get("type") or ""
+        if t == "response.output_text.delta":
+            return bool((ev.get("delta") or "").strip())
+        if t == "response.function_call_arguments.delta":
+            return True
+        if t == "response.output_item.added":
+            it = ev.get("item") or {}
+            # message 项不算产出（等文本增量），reasoning 也不算；
+            # 只有真正的工具调用项才算
+            return isinstance(it, dict) and it.get("type") in (
+                "function_call", "custom_tool_call", "local_shell_call", "mcp_call")
+        return False
+
+    def _relay_stream(self, resp, body, headers, ns_map, t0, nudges_left, id_tag=""):
+        """
+        直通流转发，带三层回合防护：
+
+        1. 产出检测：看见第一个实际产出事件前，把已到达事件扣在手里不发
+           （Codex 无感）；响应结束时若没有任何产出（空回合），整个丢弃。
+        2. 计划回合检测：输出了实质文本但零工具调用且像交接摘要/执行计划时，
+           扣住 completed，带「立即执行」指令重发；Codex 看到的是同一条流。
+        3. 自动续跑：两种情况都向上游重发，最多 AUTO_CONTINUE_MAX 次，
+           Codex 不消耗自己的回合和重试预算。
+        """
+        hold = []          # 扣留的事件（产出出现前不发）
+        got_output = False
+        saw_completed = False
+        saw_tool_call = False
+        text_buf = []
+        completed_raw = None
+        cont_tag = id_tag
+
+        def send(raw):
+            self.wfile.write(_remap_sse_ids(raw, cont_tag) + b"\n\n")
+            self.wfile.flush()
+
+        buf = b""
+        try:
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n\n" in buf:
+                    raw, buf = buf.split(b"\n\n", 1)
+                    raw = self._rewrite_sse(raw, ns_map)
+                    ev = self._sse_json(raw)
+                    if isinstance(ev, dict):
+                        et = ev.get("type") or ""
+                        if et in ("response.completed", "response.failed"):
+                            saw_completed = True
+                        if et == "response.output_text.delta":
+                            text_buf.append(ev.get("delta") or "")
+                        if et in ("response.function_call_arguments.delta",
+                                  "response.custom_tool_call_input.delta"):
+                            saw_tool_call = True
+                        if et == "response.output_item.added":
+                            it = ev.get("item") or {}
+                            if isinstance(it, dict) and it.get("type") in (
+                                    "function_call", "custom_tool_call",
+                                    "local_shell_call", "mcp_call"):
+                                saw_tool_call = True
+                    if not got_output and self._is_output_event(ev):
+                        got_output = True
+                        for h in hold:
+                            send(h)
+                        hold.clear()
+                    if et == "response.completed":
+                        completed_raw = raw  # 先扣住：判定是否计划回合后再决定发不发
+                    elif got_output:
+                        send(raw)
+                    else:
+                        hold.append(raw)
+        except (BrokenPipeError, ConnectionResetError):
+            log("client disconnected mid-stream %s (%.1fs)" % (self.path, time.monotonic() - t0))
+            return
+
+        if got_output:
+            # 计划/交接摘要回合：文本照常发给用户，但扣住 completed，追加执行指令重发
+            if nudges_left > 0 and _is_plan_only("".join(text_buf), saw_tool_call):
+                log("plan-only output on %s (%.1fs), nudges_left=%d"
+                    % (self.path, time.monotonic() - t0, nudges_left))
+                try:
+                    resp.close()
+                except Exception:
+                    pass
+                new_body = _build_nudged_body(body, PLAN_NUDGE_MSG)
+                if new_body:
+                    h = dict(headers)
+                    h["Content-Length"] = str(len(new_body))
+                    req = urllib.request.Request(UPSTREAM + self.path, data=new_body,
+                                                 method="POST", headers=h)
+                    try:
+                        resp2 = _open_with_ratelimit(req, "plan-continue %s" % self.path)
+                    except Exception as e:
+                        log("plan-continue upstream error: %r" % (e,))
+                        if completed_raw:
+                            send(completed_raw)
+                        return
+                    self._relay_stream(resp2, new_body, headers, ns_map, t0,
+                                       nudges_left - 1, "c%d_" % (AUTO_CONTINUE_MAX - nudges_left))
+                    return
+            if completed_raw:
+                send(completed_raw)
+            if not saw_completed:
+                log("WARNING: upstream %s stream ended WITHOUT response.completed (%.1fs)"
+                    % (self.path, time.monotonic() - t0))
+                self._send_fail_event("upstream_stream_incomplete",
+                                      "upstream stream ended without response.completed")
+            return
+
+        # ---- 空响应：丢弃，自动续跑 ----
+        log("empty output response on %s (%.1fs), nudges_left=%d"
+            % (self.path, time.monotonic() - t0, nudges_left))
+        try:
+            resp.close()
+        except Exception:
+            pass
+
+        if nudges_left > 0:
+            new_body = _build_nudged_body(body)
+            if new_body:
+                h = dict(headers)
+                h["Content-Length"] = str(len(new_body))
+                req = urllib.request.Request(UPSTREAM + self.path, data=new_body,
+                                             method="POST", headers=h)
+                try:
+                    resp2 = _open_with_ratelimit(req, "auto-continue %s" % self.path)
+                except Exception as e:
+                    log("auto-continue upstream error: %r" % (e,))
+                    self._send_fail_event("auto_continue_failed", repr(e))
+                    return
+                log("auto-continue -> %s 200 (%.1fs)" % (self.path, time.monotonic() - t0))
+                self._relay_stream(resp2, new_body, headers, ns_map, t0, nudges_left - 1)
+                return
+
+        # 续跑次数用尽/构造失败：丢弃空响应（含扣留事件），合成 failed 收尾
+        hold.clear()
+        self._send_fail_event("empty_output",
+                              "model returned empty output; auto-continue exhausted")
+
+    @staticmethod
+    def _rewrite_sse(raw, ns_map):
+        """重写单个 SSE 事件块：data: 里的 JSON 需还原 namespace 形式。"""
+        if not ns_map:
+            return raw
+        lines = raw.split(b"\n")
+        out = []
+        for line in lines:
+            if line.startswith(b"data: ") and not line.startswith(b"data: [DONE]"):
+                try:
+                    j = json.loads(line[6:])
+                    j = restore_namespace_calls(j, ns_map)
+                    line = b"data: " + json.dumps(j, ensure_ascii=False).encode("utf-8")
+                except Exception:
+                    pass
+            out.append(line)
+        return b"\n".join(out)
+
+    def _bridge_chat(self, chat_body, headers, ns_map, nudges_left=AUTO_CONTINUE_MAX, id_tag=""):
+        """
+        把已转换好的 Chat Completions 请求发往 /v1/chat/completions，
+        并把 Chat 的流式响应实时转写成 Responses SSE 事件流回给 Codex。
+        """
+        t0 = time.monotonic()
+        url = UPSTREAM + "/v1/chat/completions"
+        h = dict(headers)
+        h["Content-Type"] = "application/json"
+        h["Accept"] = "text/event-stream"
+        h["Content-Length"] = str(len(chat_body))
+        h.pop("Transfer-Encoding", None)
+        req = urllib.request.Request(url, data=chat_body, method="POST", headers=h)
+
+        try:
+            resp = _open_with_ratelimit(req, "chat bridge")
+        except urllib.error.HTTPError as e:
+            data = getattr(e, "_agnes_body", b"") or e.read()
+            with _lock:
+                _stats["errors"] += 1
+            log("chat bridge -> %s: %s" % (e.code, data[:400].decode("utf-8", "replace")))
+            self.send_response(e.code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        except Exception as e:
+            with _lock:
+                _stats["errors"] += 1
+            log("chat bridge error: %r" % (e,))
+            data = json.dumps({"error": {"message": "codex-spring chat bridge error: %r" % (e,),
+                                         "type": "proxy_error"}}).encode("utf-8")
+            self.send_response(502)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+            return
+
+        try:
+            model = json.loads(chat_body).get("model", DEFAULT_MODEL)
+        except Exception:
+            model = DEFAULT_MODEL
+        resp_id = "resp_bridge_%d" % threading.get_ident()
+
+        self.send_response(200)
+        self.send_header("Content-Type", "text/event-stream")
+        self.send_header("Cache-Control", "no-cache")
+        self.send_header("Connection", "close")
+        self.end_headers()
+        self.close_connection = True
+        log("chat bridge upstream 200 (%.1fs)" % (time.monotonic() - t0))
+
+        _ev_count = [0]
+        _rc = 0
+        try:
+            for m in json.loads(chat_body).get("messages") or []:
+                if isinstance(m, dict) and m.get("reasoning_content"):
+                    _rc += 1
+        except Exception:
+            pass
+        log("chat bridge: %d messages with reasoning_content" % _rc)
+
+        def raw_send(data):
+            self.wfile.write(data)
+
+        pending_emit = []   # 产出出现前扣留的事件
+        got_out = [False]
+
+        def emit(ev):
+            _ev_count[0] += 1
+            _dump_bridge("emit", ev)
+            data = b"data: " + json.dumps(ev, ensure_ascii=False).encode("utf-8") + b"\n\n"
+            if got_out[0]:
+                raw_send(data)
+                return
+            # 产出检测：第一个实际产出事件触发放行
+            if self._is_output_event(ev):
+                got_out[0] = True
+                pending_emit.append(data)
+                for p in pending_emit:
+                    raw_send(p)
+                pending_emit[:] = []
+                self.wfile.flush()
+                return
+            if ev.get("type") == "response.completed":
+                return  # 空响应的 completed 扣住不发
+            pending_emit.append(data)
+
+        emit({"type": "response.created",
+              "response": {"id": resp_id, "model": model, "status": "in_progress", "output": []}})
+
+        out_slots = []            # 最终 output 数组（占位 None）
+        msg_state = None          # {"id", "output_index", "full": [str]}
+        calls = {}                # chat tool_call index -> 状态
+        usage = {}
+
+        def finalize():
+            """产出最终事件；completed 由调用方决定何时发出（计划回合要扣住）。"""
+            if msg_state is not None:
+                text = "".join(msg_state["full"])
+                item = {"id": msg_state["id"], "type": "message", "role": "assistant",
+                        "status": "completed",
+                        "content": [{"type": "output_text", "text": text, "annotations": []}]}
+                out_slots[msg_state["output_index"]] = item
+                emit({"type": "response.output_text.done",
+                      "item_id": msg_state["id"],
+                      "output_index": msg_state["output_index"],
+                      "content_index": 0, "text": text})
+                emit({"type": "response.output_item.done",
+                      "output_index": msg_state["output_index"], "item": item})
+            for idx in sorted(calls):
+                st = calls[idx]
+                name, args = st["name"], st["args"]
+                if name in ns_map:
+                    item = {"id": st["item_id"], "type": "namespace", "call_id": st["id"],
+                            "name": ns_map[name], "tool_name": name.split("__", 1)[1],
+                            "arguments": args, "status": "completed"}
+                else:
+                    item = {"id": st["item_id"], "type": "function_call", "call_id": st["id"],
+                            "name": name, "arguments": args, "status": "completed"}
+                out_slots[st["output_index"]] = item
+                emit({"type": "response.function_call_arguments.done",
+                      "item_id": st["item_id"], "output_index": st["output_index"],
+                      "arguments": args})
+                emit({"type": "response.output_item.done",
+                      "output_index": st["output_index"], "item": item})
+        def emit_completed():
+            pt = usage.get("prompt_tokens", 0)
+            ct = usage.get("completion_tokens", 0)
+            emit({"type": "response.completed",
+                  "response": {"id": resp_id, "model": model, "status": "completed",
+                               "output": [x for x in out_slots if x is not None],
+                               "usage": {"input_tokens": pt, "output_tokens": ct,
+                                         "total_tokens": usage.get("total_tokens", pt + ct)}}})
+
+        buf = b""
+        try:
+            while True:
+                chunk = resp.read(4096)
+                if not chunk:
+                    break
+                buf += chunk
+                while b"\n" in buf:
+                    line, buf = buf.split(b"\n", 1)
+                    line = line.strip()
+                    if not line.startswith(b"data:"):
+                        continue
+                    payload = line[5:].strip()
+                    if not payload or payload == b"[DONE]":
+                        continue
+                    try:
+                        ev = json.loads(payload)
+                    except Exception:
+                        continue
+                    _dump_bridge("chat-raw", payload.decode("utf-8", "replace")[:600])
+                    if ev.get("usage"):
+                        usage = ev["usage"]
+                    choices = ev.get("choices") or []
+                    if not choices:
+                        continue
+                    d = choices[0].get("delta") or {}
+
+                    txt = d.get("content")
+                    if txt:
+                        if msg_state is None:
+                            msg_state = {"id": "msg_%s0" % id_tag,
+                                         "output_index": len(out_slots), "full": []}
+                            out_slots.append(None)
+                            emit({"type": "response.output_item.added",
+                                  "output_index": msg_state["output_index"],
+                                  "item": {"id": msg_state["id"], "type": "message",
+                                           "role": "assistant", "status": "in_progress",
+                                           "content": []}})
+                        msg_state["full"].append(txt)
+                        emit({"type": "response.output_text.delta",
+                              "item_id": msg_state["id"],
+                              "output_index": msg_state["output_index"],
+                              "content_index": 0, "delta": txt})
+
+                    for tc in d.get("tool_calls") or []:
+                        if not isinstance(tc, dict):
+                            continue
+                        idx = tc.get("index", 0)
+                        fn = tc.get("function") or {}
+                        st = calls.get(idx)
+                        if st is None:
+                            st = {"id": tc.get("id") or ("call_%d" % idx),
+                                  "name": "", "args": "",
+                                  "item_id": "fc_%s%d" % (id_tag, idx),
+                                  "output_index": None}
+                            calls[idx] = st
+                        if tc.get("id"):
+                            st["id"] = tc["id"]
+                        n = fn.get("name")
+                        if n:
+                            st["name"] += n
+                        a = fn.get("arguments")
+                        if a:
+                            st["args"] += a
+                        if st["output_index"] is None:
+                            st["output_index"] = len(out_slots)
+                            out_slots.append(None)
+                            emit({"type": "response.output_item.added",
+                                  "output_index": st["output_index"],
+                                  "item": {"id": st["item_id"], "type": "function_call",
+                                           "call_id": st["id"], "name": st["name"],
+                                           "arguments": "", "status": "in_progress"}})
+                        if a:
+                            emit({"type": "response.function_call_arguments.delta",
+                                  "item_id": st["item_id"],
+                                  "output_index": st["output_index"], "delta": a})
+            finalize()
+            plan_text = "".join(msg_state["full"]) if msg_state else ""
+            if got_out[0] and nudges_left > 0 and _is_plan_only(plan_text, bool(calls)):
+                log("chat bridge plan-only output -> auto-continue (left=%d, %.1fs)"
+                    % (nudges_left, time.monotonic() - t0))
+                nb = _build_nudged_chat_body(chat_body, PLAN_NUDGE_MSG)
+                if nb:
+                    self._bridge_chat(nb, headers, ns_map, nudges_left - 1,
+                                      "c%d_" % (AUTO_CONTINUE_MAX - nudges_left))
+                    return
+            if not got_out[0]:
+                # 空响应：自动续跑，或次数用尽后放行扣留事件并补 completed
+                nb = _build_nudged_chat_body(chat_body) if nudges_left > 0 else None
+                if nb:
+                    log("chat bridge empty output -> auto-continue (left=%d, %.1fs)"
+                        % (nudges_left, time.monotonic() - t0))
+                    self._bridge_chat(nb, headers, ns_map, nudges_left - 1,
+                                      "c%d_" % (AUTO_CONTINUE_MAX - nudges_left))
+                    return
+            if got_out[0]:
+                emit_completed()
+            else:
+                for p in pending_emit:
+                    raw_send(p)
+                pending_emit[:] = []
+                raw_send(b"data: " + json.dumps({
+                    "type": "response.completed",
+                    "response": {"id": resp_id, "model": model, "status": "completed",
+                                 "output": [], "usage": {"input_tokens": 0, "output_tokens": 0}},
+                }, ensure_ascii=False).encode("utf-8") + b"\n\n")
+            self.wfile.flush()
+            log("chat bridge done (%.1fs, %d events, usage=%s)" % (
+                time.monotonic() - t0, _ev_count[0], usage or "none"))
+        except (BrokenPipeError, ConnectionResetError):
+            log("chat bridge client disconnected mid-stream (%.1fs, %d events)" % (
+                time.monotonic() - t0, _ev_count[0]))
+        except Exception as e:
+            log("chat bridge stream error: %r" % (e,))
+            try:
+                for p in pending_emit:
+                    raw_send(p)
+                pending_emit[:] = []
+                self._send_fail_event("bridge_stream_error", repr(e))
+            except Exception:
+                pass
+        finally:
+            try:
+                resp.close()
+            except Exception:
+                pass
+        with _lock:
+            _stats["requests"] += 1
+
+    def do_POST(self):
+        self._relay("POST")
+
+    def do_GET(self):
+        self._relay("GET")
+
+
+def main():
+    global DEFAULT_MODEL, UPSTREAM
+    ap = argparse.ArgumentParser(description="Codex 桌面端 → OpenAI 兼容上游的轻量协议桥")
+    ap.add_argument("-V", "--version", action="version", version="codex-spring " + __version__)
+    ap.add_argument("--port", type=int, default=DEFAULT_PORT, help="本地监听端口")
+    ap.add_argument("--model", default=DEFAULT_MODEL, help="上游实际模型名")
+    ap.add_argument("--upstream", default=UPSTREAM, help="上游 base URL，如 https://api.example.com")
+    args = ap.parse_args()
+
+    DEFAULT_MODEL = args.model
+    UPSTREAM = args.upstream.rstrip("/")
+
+    srv = ThreadingHTTPServer(("127.0.0.1", args.port), Handler)
+    srv.daemon_threads = True
+    log("listening on http://127.0.0.1:%d/v1 -> %s (model=%s)" % (args.port, UPSTREAM, args.model))
+    try:
+        srv.serve_forever()
+    except KeyboardInterrupt:
+        pass
+
+
+if __name__ == "__main__":
+    main()

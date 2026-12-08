@@ -1,0 +1,11 @@
+blank_issues_enabled: false
+contact_links:
+  - name: 故障排查文档
+    url: https://github.com/HanShan006/codex-spring/blob/main/docs/TROUBLESHOOTING.md
+    about: 先查错误字段对照表和日志解读，很多问题有现成答案
+  - name: 兼容性矩阵
+    url: https://github.com/HanShan006/codex-spring/blob/main/docs/COMPATIBILITY.md
+    about: 确认你的上游/客户端是否属于已实测范围
+  - name: 安全漏洞（私下报告）
+    url: https://github.com/HanShan006/codex-spring/security/advisories/new
+    about: 不要在公开 issue 中描述可被利用的细节

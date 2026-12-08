@@ -1,0 +1,180 @@
+<div align="center">
+
+# codex-spring
+
+**让 ChatGPT 桌面端内置的 Codex，用上任意 OpenAI 兼容模型。**
+
+一个单文件、零依赖、只监听 `127.0.0.1` 的轻量协议桥：把 Codex 新版 Responses API 里第三方端点吃不下的字段在转发前抹平；带图片时自动切到 Chat Completions，再把响应实时转回 Responses SSE。
+
+![CI](https://github.com/HanShan006/codex-spring/actions/workflows/tests.yml/badge.svg)
+
+![Python](https://img.shields.io/badge/Python-3.8%2B-blue?logo=python\&logoColor=white)
+
+![Dependencies](https://img.shields.io/badge/dependencies-zero-brightgreen)
+
+![Version](https://img.shields.io/badge/version-0.3.0-orange)
+
+
+
+![License](https://img.shields.io/badge/license-MIT-blue)
+
+[快速开始](#-快速开始60-秒) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
+
+</div>
+
+---
+
+## 为什么需要它
+
+ChatGPT 桌面端的 Codex 只允许改 `base_url`，SDK 是内置的、改不了。它发出的请求带着一批新版 Responses API 特性——`namespace` 工具、`additional_tools`、数组化的 `function_call_output`、reasoning 回传、图片 part——多数第三方 OpenAI 兼容端点要么只有 Chat Completions，要么对这些字段校验极严，直连就是一串 400。
+
+codex-spring 把这些差异挡在本地一层，让上游看到的是它认识的请求，让 Codex 收到的仍是它期望的 Responses SSE。
+
+> **一句话定位**：它不是通用网关。如果你要 N 家供应商路由、虚拟 key、计费和管理面板，请用 [LiteLLM](https://github.com/BerriAI/litellm)。本项目只解决「一个 Codex 桌面端 + 一个上游」这件事，所以能做成单文件、零依赖、双击自启。
+
+## ✨ 它解决什么
+
+| 现象                           | 原因                                                              | 代理的处理                                                                                                                            |
+| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `tools[].type=namespace` 400 | Codex 把 multi-agent / MCP 工具打包成 namespace 类型，多数端点只认 function    | 展平成 `ns__sub` 独立 function；响应侧还原回 namespace                                                                                       |
+| `ResponseInput` 反序列化 400     | `function_call_output.output` 发成对象数组，上游只认字符串                    | 数组拼接成纯字符串                                                                                                                        |
+| `tool_choice` 400            | 工具定义内嵌在 `input.additional_tools`、顶层 tools 为空但 tool_choice 还在    | 提取合并到顶层；合并后仍无工具则删掉 tool_choice                                                                                                   |
+| 模型名 404                      | Codex 内置模型名上游不认                                                 | 未命中 `--model` 的名字统一映射                                                                                                            |
+| `107 validation errors`      | 上游 `/v1/responses` 不收图片（图片只在 Chat Completions 支持）               | **按请求动态切协议**：检测到 `input_image` 就转 `/v1/chat/completions`（图片→`image_url`、工具历史→`tool_calls`/`tool`），再把 Chat SSE 实时转回 Responses SSE |
+| reasoning 回传 400             | `/v1/responses` 不认 reasoning item；Chat 端点接受 `reasoning_content` | 直通路径剥离 reasoning；桥接路径转成 `reasoning_content`，**保住推理链**                                                                            |
+| `429 Too Many Requests` 重试风暴 | 每轮百 K token 的大请求触发配额限流；单请求退避时并发请求继续撞                            | 全局限速（最小间隔 + 并发上限）+ 429/5xx 指数退避抖动 + Retry-After 双格式解析 + **429 全局冷却**，代理层消化，不耗 Codex 重试预算                                         |
+| 上游流中途断掉                      | 直通流被提前掐断、没有 `response.completed`                                | 合成 `response.failed` SSE 收尾，Codex 明确感知失败并走自身重试                                                                                   |
+| **空消息 / 只写计划就收工**            | 模型输出 `""` 或 `\n\n`；或输出一整段交接摘要后 `stop`，零工具调用                     | **自动续跑**：拦下空回合/计划回合，追加「立即执行」指令向上游重发，最多 2 次；Codex 不消耗回合，用户不用手打「继续」                                                                |
+
+> 最后一项是本项目最有辨识度的能力：计划回合检测只在强特征下触发（显式 `CONTEXT CHECKPOINT`，或长文本 + 多个「执行计划/下一步」标记且有零工具调用），不会误伤正常的长篇问答。
+
+## 🚀 快速开始（60 秒）
+
+### 1. 启动代理
+
+```bash
+git clone https://github.com/HanShan006/codex-spring.git
+cd codex-spring
+python3 spring_proxy.py \
+  --upstream https://your-api.example.com \
+  --model your-model-name \
+  --port 15721
+```
+
+看到 `listening on http://127.0.0.1:15721/v1 -> ...` 就成功了。无需 `pip install`。用 `python3 spring_proxy.py --version` 查看版本。
+
+也可以用环境变量（方便写进启动脚本）：
+
+```bash
+export CODEX_SPRING_UPSTREAM=https://your-api.example.com
+export CODEX_SPRING_MODEL=your-model-name
+python3 spring_proxy.py
+```
+
+### 2. 配置 Codex
+
+把 [`config.example.toml`](config.example.toml) 复制到 `~/.codex/config.toml`，把 [`models.example.json`](models.example.json) 复制到 `~/.codex/models.json`，然后改掉模型名和 API key：
+
+```toml
+model = "your-model-name"
+model_provider = "spring"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+model_catalog_json = "~/.codex/models.json"
+
+[model_providers.spring]
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+experimental_bearer_token = "你的上游APIKey"
+```
+
+> ⚠️ **最容易踩的坑**：`models.json` 里必须有 `auto_compact_token_limit`（示例为 120000）。漏掉它，Codex 会按 `context_window` 的高百分比算压缩阈值，会话膨胀到 20 万 token 也不压缩，模型开始「喊口号不干活」。
+
+### 3.（可选）开机自启
+
+- macOS：用 [`examples/com.codex-spring.plist`](examples/com.codex-spring.plist) 改好路径后放进 `~/Library/LaunchAgents/`；若你的 macOS 拒绝 launchd（rc=5），改用 `examples/Applications/README.md` 里的 `.app` 启动器方案。
+- Linux：同 plist 改写成 systemd user service，或加 `~/.config/autostart` 条目。
+
+### 4. 跑测试 / 验证
+
+```bash
+python3 -m unittest discover -s tests -v   # 16 个离线单测，零第三方依赖
+curl http://127.0.0.1:15721/v1/models -H "Authorization: Bearer $KEY"
+```
+
+## 🔧 工作原理
+
+```mermaid
+flowchart LR
+    A[ChatGPT 桌面端<br/>内置 Codex] -->|Responses API<br/>127.0.0.1:15721| B{codex-spring}
+    B -->|无图片：清洗后直通| C[/v1/responses\]
+    B -->|有图片：协议桥| D[/v1/chat/completions\]
+    D -->|Chat SSE 实时转写<br/>回 Responses SSE| B
+    C --> E[(OpenAI 兼容上游)]
+    D --> E
+    B -.->|空回合 / 计划回合<br/>自动追加指令重发| B
+```
+
+`spring_proxy.py` 的处理链：
+
+1. `rewrite_request()`：模型名映射、namespace 工具展平、input 清洗、`tool_choice` 修正；
+2. 图片检测：有图 → `convert_to_chat()` → Chat 桥；无图 → 直通；
+3. 响应侧：`restore_namespace_calls()` 还原工具调用；限速、退避、断流收尾；
+4. `_relay_stream()` / `_bridge_chat()`：产出检测 + 空回合/计划回合自动续跑。
+
+## ⚙️ 配置参考
+
+| 环境变量                          | 默认                | 说明                          |
+| ----------------------------- | ----------------- | --------------------------- |
+| `CODEX_SPRING_UPSTREAM`       | Agnes 演示地址        | 上游 base URL，`--upstream` 优先 |
+| `CODEX_SPRING_MODEL`          | `agnes-3.0-flash` | 上游实际模型名，`--model` 优先        |
+| `CODEX_SPRING_PORT`           | `15721`           | 本地监听端口                      |
+| `CODEX_SPRING_MIN_INTERVAL`   | `1.5`             | 上游请求最小间隔（秒）                 |
+| `CODEX_SPRING_MAX_CONCURRENT` | `2`               | 上游最大并发                      |
+| `CODEX_SPRING_RETRIES`        | `6`               | 429/5xx 最大重试次数              |
+| `CODEX_SPRING_DEBUG_LOG`      | 空（关闭）             | 设置路径后记录桥接事件 dump            |
+
+旧版 `AGNES_*` 变量名仍兼容（新名优先）。命令行参数始终优先于环境变量。
+
+## ❓ FAQ
+
+**Q：和 LiteLLM 的本质区别？**  
+A：LiteLLM 是 N×M 通用网关（Rust core + Python SDK + DB + Dashboard），本项目是 1×1 桌面端专用桥（一个 1300 行的 Python 文件）。协议切换方式也不同：LiteLLM 按 provider 静态配置，本项目按**单个请求**判断有无图片动态切换。
+
+**Q：上游原生完整支持 Responses API（含图片、reasoning），还需要吗？**  
+A：不需要。那种情况直接把 `base_url` 指向上游即可。
+
+**Q：为什么不让 Codex 自己重试？**  
+A：空回合/计划回合时 `response.completed` 本身就来了，Codex 认为回合正常结束，根本不会重试。代理层拦下来重发，用户才不用手打「继续」。
+
+**Q：自动续跑会增加费用吗？**  
+A：会多一次上游请求。但两次空回合/计划回合上限，且大请求通常命中上游 prompt cache；相比「任务根本没做完」，代价很小。可通过 `CODEX_SPRING_MIN_INTERVAL` 控制节奏。
+
+**Q：换了供应商报 400 怎么办？**  
+A：看 `docs/TROUBLESHOOTING.md` 的字段对照表，定位是哪个新字段，改 `sanitize_input()` / `convert_to_chat()`。欢迎带脱敏日志开 issue。
+
+**Q：这能提升模型能力吗？**  
+A：不能。超大上下文（>150K）的行为退化、交接摘要复读属于模型能力上限，本桥只负责协议兼容和回合续跑。请配好 `auto_compact_token_limit`，并遵循「一会话一任务」。
+
+## 📁 仓库结构
+
+```
+codex-spring/
+├── spring_proxy.py          # 全部逻辑：单文件、零依赖
+├── config.example.toml      # Codex 配置模板
+├── models.example.json      # 模型目录模板（含自动压缩字段）
+├── tests/                   # 离线单测
+├── docs/                    # 设计说明、兼容性矩阵、故障排查
+├── examples/                # 开机自启示例
+└── .github/                 # CI、issue / PR 模板
+```
+
+## 🤝 贡献
+
+欢迎 issue 和 PR，尤其是新供应商的兼容字段。请先读 [CONTRIBUTING.md](CONTRIBUTING.md) 和 [CODE\_OF\_CONDUCT.md](CODE_OF_CONDUCT.md)。跑 `python3 -m unittest discover -s tests` 全绿再提交。
+
+如果它帮你省下了折腾 400 错误的时间，给个 ⭐ 就是最大的支持。
+
+## 📄 License
+
+[MIT](LICENSE) — 所以你完全可以把它改造成自己内部工具的桥。

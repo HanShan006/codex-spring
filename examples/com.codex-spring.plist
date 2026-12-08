@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>com.codex-spring</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/usr/bin/python3</string>
+        <string>/Users/YOURNAME/codex-spring/spring_proxy.py</string>
+        <string>--port</string>
+        <string>15721</string>
+        <string>--model</string>
+        <string>YOUR-UPSTREAM-MODEL</string>
+    </array>
+    <key>EnvironmentVariables</key>
+    <dict>
+        <key>CODEX_SPRING_UPSTREAM</key>
+        <string>https://your-api.example.com</string>
+    </dict>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/YOURNAME/.codex/codex-spring/proxy.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/YOURNAME/.codex/codex-spring/proxy.err.log</string>
+</dict>
+</plist>

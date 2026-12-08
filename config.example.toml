@@ -1,0 +1,21 @@
+# Codex 配置示例 —— 复制到 ~/.codex/config.toml 后按需修改
+# 注意：真实 API key 不要提交到 git
+
+model = "your-model-name"
+model_provider = "spring"
+preferred_auth_method = "apikey"
+forced_login_method = "api"
+model_catalog_json = "~/.codex/models.json"
+
+# 可选：压缩兜底。真正的压缩阈值在 models.json 里按模型声明
+model_auto_compact_token_limit = 120000
+
+[model_providers.spring]
+base_url = "http://127.0.0.1:15721/v1"
+wire_api = "responses"
+experimental_bearer_token = "替换为你的上游APIKey"
+
+# 可选：Codex 侧重试参数，与代理层退避互补
+request_max_retries = 2
+stream_max_retries = 2
+stream_idle_timeout_ms = 300000

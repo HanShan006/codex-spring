@@ -1,0 +1,44 @@
+name: Bug 报告
+description: 代理报错、Codex 400、任务停住等问题
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        请贴脱敏后的报错与日志。不要上传包含 API key 或用户隐私的 dump。
+  - type: textarea
+    id: symptom
+    attributes:
+      label: 现象
+      description: 报错原文 / 卡住的表现
+      placeholder: 例如：有图片时上游返回 107 validation errors
+    validations:
+      required: true
+  - type: dropdown
+    id: scenario
+    attributes:
+      label: 触发场景
+      multiple: true
+      options:
+        - 纯文本
+        - 带图片
+        - 工具调用
+        - 长会话 / 自动压缩
+        - 空消息 / 只写计划不执行
+        - 429 限流
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: 代理日志关键词
+      description: stderr 日志中的 [codex-spring] 行（脱敏）
+      render: text
+  - type: input
+    id: env
+    attributes:
+      label: 环境
+      placeholder: macOS 15 / Python 3.11 / Codex 0.174.0 / 上游厂商名
+    validations:
+      required: true
