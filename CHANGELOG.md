@@ -2,6 +2,11 @@
 
 本项目的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.4.1] - 2026-12-09
+
+### Fixed
+- **Codex 桌面端截屏图片丢失**：截屏以 `function_call_output.output` 数组形态返回 `input_image`（data URL），此前只扫描 `message.content`，导致截图被清洗逻辑降级成 `[image omitted]`，模型完全看不到画面、被迫写像素脚本盲判。现在 `prepass_images` 同样处理工具输出里的图片：先视觉转写、按指纹缓存，再把描述与防脑补条款注入回该条工具输出文本。
+
 ## [0.4.0] - 2026-12-09
 
 ### Changed

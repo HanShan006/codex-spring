@@ -37,7 +37,7 @@ from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.4.0"
+__version__ = "0.4.1"
 
 UPSTREAM = os.environ.get("CODEX_SPRING_UPSTREAM", "https://apihub.agnes-ai.com").rstrip("/")
 DEFAULT_MODEL = os.environ.get("CODEX_SPRING_MODEL", "agnes-3.0-flash")
@@ -518,12 +518,22 @@ def rewrite_request(body_bytes, default_model):
 
 
 def responses_input_has_image(j):
-    """input 里是否带图片 part（Agnes 只有 chat/completions 收图片）。"""
+    """input 里是否带图片 part（Agnes 只有 chat/completions 收图片）。
+
+    覆盖两种形态：message.content 里的图片 part，以及
+    function_call_output.output 数组里的图片 part（Codex 桌面端截屏形态）。
+    """
     items = j.get("input")
     if not isinstance(items, list):
         return False
     for it in items:
-        if not isinstance(it, dict) or it.get("type") != "message":
+        if not isinstance(it, dict):
+            continue
+        if it.get("type") == "function_call_output":
+            if _iter_output_image_urls(it.get("output")):
+                return True
+            continue
+        if it.get("type") != "message":
             continue
         c = it.get("content")
         if isinstance(c, list):
@@ -564,7 +574,8 @@ def _vision_describe_one(image_url, headers):
     t0 = time.monotonic()
     try:
         resp = _open_with_ratelimit(req, "vision describe")
-        j = json.loads(resp.read())
+        raw = resp.read()
+        j = json.loads(raw)
         desc = ((j.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
         if isinstance(desc, list):
             desc = "".join(
@@ -579,15 +590,99 @@ def _vision_describe_one(image_url, headers):
         return None
 
 
+def _vision_describe_urls(urls, headers):
+    """对一组图片 URL 逐一做视觉转写（带指纹缓存），返回描述文本列表。"""
+    descs = []
+    for u in urls:
+        fp = _vision_fingerprint(u)
+        if fp in VISION_CACHE:
+            VISION_CACHE.move_to_end(fp)
+            descs.append(VISION_CACHE[fp])
+            continue
+        d = _vision_describe_one(u, headers)
+        if d is None:
+            # 理解失败也要给出占位，保证主流程继续走直连
+            d = "[图片内容无法解析]"
+        VISION_CACHE[fp] = d
+        while len(VISION_CACHE) > VISION_CACHE_MAX:
+            VISION_CACHE.popitem(last=False)
+        descs.append(d)
+    return descs
+
+
+def _merge_image_desc_block(texts, descs):
+    """文本 + 各图描述拼成带防脑补条款的合并文本。"""
+    parts = list(texts)
+    for idx, d in enumerate(descs, 1):
+        parts.append(
+            "\n[图片 %d 内容｜视觉模型转写]\n%s\n"
+            "[图片规则] 以上是这张图全部的可靠视觉信息。引用画面内容必须以此为准："
+            "描述未提及的文字、命令、按钮一律视为图中不存在，禁止凭常识或记忆补充；"
+            "需要精确核对画面细节时，先重新截取/抽帧并把图片再发一次，不要依赖旧描述断言。"
+            % (idx, d))
+    return "\n".join(x for x in parts if x)
+
+
 def prepass_images(j, headers):
-    """有图时：图片 -> Chat 一次性理解 -> 文字描述注入回 input；返回是否改动。"""
+    """有图时：图片 -> Chat 一次性理解 -> 文字描述注入回 input；返回是否改动。
+
+    完成后 input 里不再有图片 part，后续全程走原生 /v1/responses 直连，
+    工具调用与 SSE 都不再经过 Chat 桥。
+
+    覆盖两种形态：
+    1. message.content 里的图片 part（用户贴图）；
+    2. function_call_output.output 数组里的图片 part（Codex 桌面端截屏，
+       形态如 [{"type":"input_image","image_url":"data:..."}]）。
+       若不处理，sanitize_input 会把它降级成 "[image omitted]"，模型完全看不到图。
+    """
     items = j.get("input")
     if not isinstance(items, list):
         return False
     changed = False
     new_items = []
     for it in items:
-        if not isinstance(it, dict) or it.get("type") != "message":
+        if not isinstance(it, dict):
+            new_items.append(it)
+            continue
+
+        # ---- 形态 2：function_call_output.output 数组带图（Codex 截屏）----
+        if it.get("type") == "function_call_output":
+            urls = _iter_output_image_urls(it.get("output"))
+            if not urls:
+                new_items.append(it)
+                continue
+            # 收集这条 output 里的文本 part（其余类型按 sanitize 的规则序列化兜底）
+            texts = []
+            for seg in (it.get("output") if isinstance(it.get("output"), list)
+                        else [it.get("output")]):
+                if not isinstance(seg, dict):
+                    if isinstance(seg, str):
+                        texts.append(seg)
+                    else:
+                        texts.append(str(seg))
+                    continue
+                st = seg.get("type", "")
+                if st in ("output_text", "input_text", "text", "summary_text"):
+                    texts.append(seg.get("text") or "")
+                elif st == "refusal":
+                    texts.append(seg.get("refusal") or "")
+                elif st in ("input_image", "output_image", "image_url"):
+                    pass  # 图片已收集到 urls，由描述替代
+                else:
+                    texts.append(json.dumps(seg, ensure_ascii=False))
+            descs = _vision_describe_urls(urls, headers)
+            new_it = dict(it)
+            new_it["output"] = _merge_image_desc_block(texts, descs)
+            new_items.append(new_it)
+            changed = True
+            with _lock:
+                _stats["vision_prepassed"] = _stats.get("vision_prepassed", 0) + 1
+            log("vision prepass (tool_output): %d image(s) -> %d chars text"
+                % (len(urls), len(new_it["output"])))
+            continue
+
+        # ---- 形态 1：message.content 带图（用户贴图）----
+        if it.get("type") != "message":
             new_items.append(it)
             continue
         c = it.get("content")
@@ -599,7 +694,9 @@ def prepass_images(j, headers):
         if not has_img:
             new_items.append(it)
             continue
-        texts, urls = [], []
+        # 收集这条消息里的文本 + 图片，合并成一次理解请求
+        texts = []
+        urls = []
         for seg in c:
             if not isinstance(seg, dict):
                 continue
@@ -617,24 +714,8 @@ def prepass_images(j, headers):
         if not urls:
             new_items.append(it)
             continue
-        descs = []
-        for u in urls:
-            fp = _vision_fingerprint(u)
-            if fp in VISION_CACHE:
-                VISION_CACHE.move_to_end(fp)
-                descs.append(VISION_CACHE[fp])
-                continue
-            d = _vision_describe_one(u, headers)
-            if d is None:
-                d = "[图片内容无法解析]"
-            VISION_CACHE[fp] = d
-            while len(VISION_CACHE) > VISION_CACHE_MAX:
-                VISION_CACHE.popitem(last=False)
-            descs.append(d)
-        parts = list(texts)
-        for idx, d in enumerate(descs, 1):
-            parts.append("\n[图片 %d 内容]\n%s" % (idx, d))
-        merged = "\n".join(x for x in parts if x)
+        descs = _vision_describe_urls(urls, headers)
+        merged = _merge_image_desc_block(texts, descs)
         new_it = dict(it)
         new_it["content"] = merged
         new_items.append(new_it)

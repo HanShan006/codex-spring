@@ -261,7 +261,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(out["stream"])
 
     def test_version_matches_changelog(self):
-        self.assertEqual(spring.__version__, "0.4.0")
+        self.assertEqual(spring.__version__, "0.4.1")
 
 
 class StreamTests(unittest.TestCase):

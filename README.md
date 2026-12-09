@@ -10,7 +10,7 @@
   <img src="https://github.com/HanShan006/codex-spring/actions/workflows/tests.yml/badge.svg" alt="CI">
   <img src="https://img.shields.io/badge/Python-3.8%2B-blue?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Dependencies"><br>
-  <img src="https://img.shields.io/badge/version-0.4.0-orange" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.4.1-orange" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License">
 </p>
 
