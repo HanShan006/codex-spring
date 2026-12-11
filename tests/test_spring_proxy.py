@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
 """codex-spring 离线单测：零第三方依赖，python3 -m unittest discover -s tests -v"""
+import base64
 import importlib.util
 import io
 import json
 import os
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -64,8 +66,29 @@ class ProtocolTests(unittest.TestCase):
         changed, notes, extracted = spring.sanitize_input(payload)
         self.assertTrue(changed)
         self.assertEqual(payload["input"], [
-            {"type": "function_call_output", "call_id": "c1", "output": "ok!"}])
-        self.assertTrue(any("dropped item type='reasoning'" == n for n in notes))
+            {"type": "function_call_output", "call_id": "c1", "output": "ok!"},
+            {"type": "reasoning", "summary": ["x"]}])
+        self.assertFalse(any("dropped item type='reasoning'" == n for n in notes))
+
+    def test_reasoning_passthrough_and_drop_switch(self):
+        """直连路径原样回传 reasoning（含 encrypted_content），仅剥私有字段；开关可回退。"""
+        item = {"type": "reasoning", "id": "rs_1", "summary": [],
+                "content": [{"type": "reasoning_text", "text": "先读文件"}],
+                "encrypted_content": "sglang-reasoning-v1.XXXX",
+                "internal_chat_message_metadata_passthrough": {"turn_id": "t1"}}
+        payload = {"input": [item]}
+        spring.sanitize_input(payload)
+        r = payload["input"][0]
+        self.assertEqual(r["encrypted_content"], "sglang-reasoning-v1.XXXX")
+        self.assertNotIn("internal_chat_message_metadata_passthrough", r)
+
+        spring.DROP_REASONING = True
+        try:
+            payload = {"input": [dict(item)]}
+            spring.sanitize_input(payload)
+            self.assertEqual(payload["input"], [])
+        finally:
+            spring.DROP_REASONING = False
 
     def test_retry_after_formats(self):
         self.assertEqual(spring._parse_retry_after("3"), 3.0)
@@ -167,6 +190,53 @@ class ProtocolTests(unittest.TestCase):
         finally:
             del spring._vision_describe_one
 
+    def test_vision_fingerprint_is_content_based(self):
+        """同一张图换成 data URI / 本地路径 / file:// 应算同一指纹。"""
+        raw = b"\x89PNG\r\n\x1a\nFIXTURE"
+        uri = "data:image/png;base64," + base64.b64encode(raw).decode()
+        fd, path = tempfile.mkstemp(suffix=".png")
+        try:
+            os.write(fd, raw); os.close(fd)
+            fps = {spring._vision_fingerprint(uri), spring._vision_fingerprint(path),
+                   spring._vision_fingerprint("file://" + path)}
+            self.assertEqual(len(fps), 1, "跨形态内容指纹应一致")
+            other = "data:image/png;base64," + base64.b64encode(b"DIFFERENT").decode()
+            self.assertNotEqual(spring._vision_fingerprint(other), fps.pop())
+        finally:
+            os.unlink(path)
+
+    def test_vision_cache_hits_across_url_forms(self):
+        """先用 data URI 转写，再换成同一张图的本地路径，应命中缓存不重复调用。"""
+        spring.VISION_CACHE.clear()
+        calls = []
+        spring._vision_describe_one = lambda u, h: (calls.append(u) or "描述")
+        try:
+            raw = b"same-bytes"
+            uri = "data:image/png;base64," + base64.b64encode(raw).decode()
+            fd, path = tempfile.mkstemp(suffix=".png")
+            try:
+                os.write(fd, raw); os.close(fd)
+                self.assertEqual(spring._vision_describe_urls([uri], {})[0], "描述")
+                spring._vision_describe_urls([path], {})
+                self.assertEqual(len(calls), 1, "换路径应命中缓存")
+            finally:
+                os.unlink(path)
+        finally:
+            del spring._vision_describe_one
+
+    def test_vision_failure_hints_retry_and_not_cached(self):
+        """转写失败给可执行的重试提示，且不写缓存（否则重新截图仍命中失败）。"""
+        spring.VISION_CACHE.clear()
+        spring._vision_describe_one = lambda u, h: None
+        try:
+            uri = "data:image/jpeg;base64," + base64.b64encode(b"fail").decode()
+            msg = spring._vision_describe_urls([uri], {})[0]
+            self.assertIn("view_image", msg)
+            self.assertNotIn("[图片内容无法解析]", msg)
+            self.assertEqual(len(spring.VISION_CACHE), 0, "失败不应写入缓存")
+        finally:
+            del spring._vision_describe_one
+
     def test_rewrite_request_stays_responses_for_sanitized_input(self):
         """清洗后的纯文本 input 保持 Responses 直连，不切 chat。"""
         body = json.dumps({
@@ -239,12 +309,23 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(any(m.get("reasoning_content") for m in chat["messages"]))
 
     def test_restore_namespace_calls(self):
+        # Codex 桌面端要求保持标准 function_call 形态，只靠 namespace 字段派发；
+        # 改 item type 或改事件 type 都会让工具调用卡死（2026-12-11 实测）。
         payload = {"type": "response.output_item.added",
                    "item": {"id": "i1", "type": "function_call", "name": "ns__sub"}}
         out = spring.restore_namespace_calls(payload, {"ns__sub": "ns"})
-        self.assertEqual(out["item"]["type"], "namespace")
-        self.assertEqual(out["item"]["name"], "ns")
+        self.assertEqual(out["item"]["type"], "function_call")
+        self.assertEqual(out["item"]["name"], "ns__sub")
+        self.assertEqual(out["item"]["namespace"], "ns")
         self.assertEqual(out["item"]["tool_name"], "sub")
+
+        # .done 事件名必须保持标准名，Codex 靠它收尾工具调用
+        done = {"type": "response.function_call_arguments.done",
+                "name": "ns__sub", "arguments": "{}"}
+        out2 = spring.restore_namespace_calls(done, {"ns__sub": "ns"})
+        self.assertEqual(out2["type"], "response.function_call_arguments.done")
+        self.assertNotIn("namespace_call_arguments", out2["type"])
+        self.assertEqual(out2["namespace"], "ns")
 
     def test_output_event_ignores_whitespace(self):
         self.assertFalse(spring.Handler._is_output_event(
@@ -261,7 +342,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(out["stream"])
 
     def test_version_matches_changelog(self):
-        self.assertEqual(spring.__version__, "0.4.1")
+        self.assertEqual(spring.__version__, "0.4.4")
 
 
 class StreamTests(unittest.TestCase):

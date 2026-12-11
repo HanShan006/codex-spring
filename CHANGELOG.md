@@ -2,6 +2,23 @@
 
 本项目的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.4.4] - 2026-12-11
+
+### Fixed
+- **namespace/MCP 工具调用卡死（严重）**：Codex 桌面端浏览器/插件类工具走 `type:"namespace"` 展平通道。此前代理还原时把 function_call item 的 `type` 改成 `namespace`、并把 `response.function_call_arguments.done` 事件改名为 `namespace_call_arguments.done`。Codex 桌面端实际要求保持标准 function_call 形态、靠 item 上的 `namespace` 字段（非空）派发，并监听标准 `.done` 事件收尾——改名导致工具调用悬空，表现为"输出一句'初始化浏览器环境'就停住"。真实流量诊断日志 + Codex.app 二进制反求 + OpenAI 官方文档三方确认。现在只注入 `namespace`/`tool_name` 字段，不改 type、不改事件名；bridge 合成同步。
+
+## [0.4.3] - 2026-12-10
+
+### Fixed
+- **图片描述缓存改为内容哈希**：此前按 URL 字符串做指纹，同一张图换成另一个路径/URL（或 base64 变体）会重复调用视觉接口。现在 data URI 解码后按原始字节、本地文件按文件内容、`http(s)` URL 按下载内容计算 SHA-256 指纹（上限 12MB），跨形态命中同一缓存。
+- **视觉转写失败不再写死结论**：原先失败塞入 `[图片内容无法解析]` 并写入缓存，模型按"[图片规则]"重新截图后仍命中同一失败缓存、陷入死循环。现在改为可执行提示「[未读到图] …请重新调用 view_image」，且**失败不写入缓存**，下次取图可正常重试。
+
+## [0.4.2] - 2026-12-10
+
+### Fixed
+- **推理链回传（重大能力修复）**：直连路径此前无条件剥离 `reasoning` item，导致 Codex 每轮工具调用后丢失自己的推理状态——OpenAI 官方文档与行业实测一致表明这会"静默降智"（忘记调用前的计划、重复/错误调用工具、多轮效果随轮数下降）。现在 `/v1/responses` 直连路径**原样回传 reasoning**（含 `encrypted_content`、`content`、`id`、`summary`），仅剥掉无关的私有字段 `internal_chat_message_metadata_passthrough`。已实测 Agnes 上游接受该形态并返回 200。
+- 回退开关 `CODEX_SPRING_DROP_REASONING=1` 可恢复旧的丢弃行为；bridge 模式因转成 thinking part 会触发 role 校验 400，仍保持丢弃。
+
 ## [0.4.1] - 2026-12-09
 
 ### Fixed

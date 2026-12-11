@@ -22,6 +22,7 @@ codex-spring —— 让 Codex 桌面端用上任意 OpenAI 兼容模型的轻量
 """
 
 import argparse
+import base64
 import hashlib
 import json
 import os
@@ -37,7 +38,7 @@ from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.4.1"
+__version__ = "0.4.4"
 
 UPSTREAM = os.environ.get("CODEX_SPRING_UPSTREAM", "https://apihub.agnes-ai.com").rstrip("/")
 DEFAULT_MODEL = os.environ.get("CODEX_SPRING_MODEL", "agnes-3.0-flash")
@@ -73,12 +74,26 @@ STALL_NUDGE_MSG = ("[系统提示] 你连续几轮只说要做什么（\"我先�
                    "不要再输出任何\"我将要/先去/继续\"的过渡语。")
 AUTO_CONTINUE_MAX = 2  # 单个客户端请求最多自动续跑次数（空回合/计划回合/承诺回合共享）
 
-# 图片桥是否回传历史推理块（reasoning -> reasoning_content）。
-# 实测：保留 34~90 条 reasoning_content 会让模型陷入"承诺不执行"复读
-# （prompt 膨胀到 100K，历史里全是"我要去定位/马上动手"却没执行的推理），
-# 输出退化为 8~14 token 的过渡语、零工具调用。直通模式一直丢弃推理块且工作正常。
-# 默认丢弃；设 CODEX_SPRING_KEEP_REASONING=1 可回滚到旧行为。
-KEEP_BRIDGE_REASONING = os.environ.get("CODEX_SPRING_KEEP_REASONING", "0") == "1"
+# 推理块回传策略（2026-12-10 修正）
+# ------------------------------------------------------------------
+# 旧行为：直连路径也无条件剥离 reasoning item，理由是"保留会撑大 prompt
+# 并让 flash 复读承诺不执行"。这个判断是错的：
+#   - OpenAI 官方《推理最佳实践》要求多轮工具调用时回传 reasoning item
+#     （至少保留最后一条函数调用与上一用户消息之间的全部推理项），
+#     否则模型每轮都要重新推理，函数调用质量下降、token 上升。
+#   - OpenAI 的 Codex agent loop 本身就是无状态 + 原样回传 encrypted_content。
+#   - 行业共识（火山引擎 FAQ / litellm 事故报告）：不回传思考块不报任何错，
+#     但静默降智——多轮工具调用随轮数增加而变差、"忘记刚才的计划"。
+#   - 2026-12-10 实测：Agnes /v1/responses 完整接受 Codex 形态的 reasoning
+#     item（含 encrypted_content + reasoning_text content），HTTP 200 且
+#     响应继续产出 reasoning。SGLang 状态编码不绑组织，无跨账号解密问题。
+# 现在默认**原样回传** reasoning item（含 encrypted_content、content、id、
+# summary），只剥掉 Agnes 不需要的私有字段 internal_chat_message_metadata_passthrough。
+# 回退开关：AGNES_DROP_REASONING=1 恢复旧的"全部丢弃"行为。
+# 注意 Chat 协议桥（bridge 模式）仍按旧逻辑丢弃——那条路径会转成 thinking
+# part 触发 role 校验 400，与直连路径不同。
+DROP_REASONING = os.environ.get("AGNES_DROP_REASONING", "0") == "1"
+KEEP_BRIDGE_REASONING = os.environ.get("AGNES_KEEP_BRIDGE_REASONING", "0") == "1"
 
 # ---- 图片处理策略（默认前置理解，直连执行）----
 # prepass：有图时先用 /v1/chat/completions 做一次性图片理解，把描述以文本注入，
@@ -94,8 +109,15 @@ VISION_PROMPT = (
     "3. 如果是图表/文档，列出关键数据与结论；\n"
     "4. 只描述图片里客观存在的内容。不要说'我会/我先/接下来'，不要提建议或下一步计划。"
 )
-VISION_CACHE = OrderedDict()
+VISION_CACHE = OrderedDict()   # 内容指纹 -> 描述文本（同一张图换 URL/路径也命中）
 VISION_CACHE_MAX = 64
+VISION_TIMEOUT = 60
+# 转写失败时给主模型的明确指令：不是"无法解析"这种死结论，而是可执行的重试提示。
+VISION_FAIL_MSG = (
+    "[未读到图] 视觉转写失败（上游连接错误/超时），本条没有可用的画面信息。"
+    "请重新调用 view_image 重新读取这张图；不要依据文件名、路径或常识猜测画面内容。"
+)
+VISION_FINGERPRINT_MAX = 12 * 1024 * 1024  # 内容哈希最多读 12MB，防止超大图卡住
 
 # 需要改名映射的工具类型: codex 名 -> agnes 认的 名
 TOOL_TYPE_RENAMES = {
@@ -291,9 +313,17 @@ def flatten_tools(tools):
 
 
 def restore_namespace_calls(payload, ns_map):
-    """
-    模型返回的 tool_call 可能是展平后的名字 "ns__sub"，
-    还原成 Codex 认识的 {"type":"namespace","name":"ns","tool_name":"sub"} 形式。
+    """把展平工具名 ns__sub 的调用还原成 Codex 桌面端认识的形式。
+
+    关键（2026-12-11 修正，二进制反求 + 真实流量双重确认）：
+    Codex 桌面端要求 function_call 保持标准形态，靠 item 上的
+    `namespace` 字段（非空字符串）来派发动态工具；缺该字段会报
+    "dynamic tool namespace must not be empty" / "unsupported call"。
+    - **不改 item["type"]**（保持 "function_call"，不能改成 "namespace"）；
+    - **不改 name**（保持展平名 ns__sub，与展平时发出的工具定义一致）；
+    - **不改事件 type**（function_call_arguments.delta/.done 保持标准名，
+      Codex 靠 .done 收尾工具调用，改名会让工具调用悬空卡死）。
+    只追加 `namespace` 字段（值为 ns 名）+ `tool_name`（子工具名，供调试）。
     """
     if not isinstance(payload, dict):
         return payload
@@ -304,26 +334,27 @@ def restore_namespace_calls(payload, ns_map):
         if item.get("type") == "function_call":
             name = item.get("name") or ""
             if name in ns_map:
-                item["type"] = "namespace"
-                item["name"] = ns_map[name]
+                item["namespace"] = ns_map[name]
                 item["tool_name"] = name.split("__", 1)[1]
 
     for item in payload.get("output") or []:
         fix_item(item)
 
-    # 流式事件里的 response.output_item.added
+    # 流式事件里的 response.output_item.added / output_item.done
     ev_type = payload.get("type") or ""
     if ev_type.endswith("output_item.added") or ev_type.endswith("output_item.done"):
         item = payload.get("item")
         if isinstance(item, dict):
             fix_item(item)
 
-    # 流式增量里的 function_call_arguments.delta / .done
-    if ev_type.endswith("function_call_arguments.delta") or ev_type.endswith("function_call_arguments.done"):
+    # function_call_arguments.delta/.done 保持标准事件名与展平 name，
+    # 只在 .done 上补 namespace/tool_name（.delta 只带增量，无需改）。
+    # 绝不能把事件 type 改成 namespace_call_arguments.* —— Codex 桌面端
+    # 监听标准 function_call_arguments.done 收尾，改名会导致工具调用卡死。
+    if ev_type.endswith("function_call_arguments.done"):
         name = payload.get("name") or ""
         if name in ns_map:
-            payload["type"] = payload["type"].replace("function_call_arguments", "namespace_call_arguments")
-            payload["name"] = ns_map[name]
+            payload["namespace"] = ns_map[name]
             payload["tool_name"] = name.split("__", 1)[1]
 
     return payload
@@ -339,10 +370,13 @@ def sanitize_input(payload, keep_images=False):
     3. message.content 数组归一化为纯字符串：只保留文本 part，
        图片等非文本 part 替换为占位符（Agnes 的 Responses->Chat 转换器
        遇到 input_image 会产出 type:'unknown' part 而 400）。
-    4. 删除 Agnes 不认的 input item 类型：
-       - reasoning 回传块（Agnes 转成 thinking part 后触发
-         validate_thinking_parts_role 的 role 校验 400）；
-       - 白名单外的其它类型一律剥掉。
+    4. input item 清洗：
+       - reasoning 回传块：直连路径默认原样保留（含 encrypted_content 与
+         reasoning_text content），仅剥掉私有字段
+         internal_chat_message_metadata_passthrough；bridge 路径仍剥掉
+         （转 Chat 会变成 thinking part 触发 role 校验 400）。
+         设 AGNES_DROP_REASONING=1 可恢复旧的"全部丢弃"行为。
+       - 其它白名单外的类型一律剥掉。
     返回 (是否改动, 清洗明细, 提取出的工具列表)
     """
     items = payload.get("input")
@@ -350,6 +384,8 @@ def sanitize_input(payload, keep_images=False):
         return False, [], []
 
     ALLOWED = {"message", "function_call", "function_call_output"}
+    # 直连路径保留 reasoning；bridge 路径仍丢弃（Chat 转换会 400）
+    REASONING_FIELDS = ("type", "id", "summary", "content", "encrypted_content")
     changed = False
     notes = []
     extracted = []
@@ -385,10 +421,22 @@ def sanitize_input(payload, keep_images=False):
             notes.append("dropped non-dict item")
             continue
         itype = it.get("type")
-        if keep_images and itype == "reasoning" and KEEP_BRIDGE_REASONING:
-            # 回滚开关开启时才放行 reasoning。默认丢弃——见 KEEP_BRIDGE_REASONING 注释：
-            # 保留历史推理会把 prompt 撑到 100K 并让模型复读"承诺不执行"。
-            kept.append(it)
+        if itype == "reasoning":
+            # 直连（prepass）：默认原样回传推理状态；只剥掉 Agnes 不需要的私有字段。
+            # bridge：转 Chat 会变成 thinking part 触发 role 校验 400，仍按旧行为丢弃。
+            if not keep_images and not DROP_REASONING:
+                clean = {k: v for k, v in it.items() if k in REASONING_FIELDS}
+                if clean != it:
+                    changed = True
+                    notes.append("cleaned reasoning(%s)" % it.get("id", ""))
+                kept.append(clean)
+                continue
+            if keep_images and KEEP_BRIDGE_REASONING:
+                kept.append(it)
+                continue
+            # 默认丢弃（bridge 或显式回退开关）
+            changed = True
+            notes.append("dropped item type='reasoning'")
             continue
         if itype == "additional_tools":
             # Codex 新版把工具定义内嵌在 input 里，提取合并到顶层 tools
@@ -544,12 +592,46 @@ def responses_input_has_image(j):
     return False
 
 
-def _vision_fingerprint(url):
-    """图片 URL（常是 data URI）的短指纹，用于缓存描述。"""
+def _image_bytes_for_hash(url):
+    """取出图片原始字节用于内容哈希：data URI / 本地文件 / http URL。失败返回 None。"""
     try:
-        return hashlib.sha256(url.encode("utf-8", "replace")).hexdigest()[:20]
+        if not isinstance(url, str):
+            return None
+        s = url.strip()
+        if s.lower().startswith("data:"):
+            # data:[<mime>];base64,<payload> —— 只哈希解码后的字节，忽略 mime/base64 变体
+            comma = s.find(",")
+            if comma < 0:
+                return None
+            meta, payload = s[:comma], s[comma + 1:]
+            if ";base64" in meta.lower():
+                return base64.b64decode(payload)
+            return payload.encode("utf-8", "replace")
+        if s.lower().startswith("file://"):
+            path = s[7:]
+            with open(path, "rb") as f:
+                return f.read(VISION_FINGERPRINT_MAX)
+        if s.lower().startswith(("http://", "https://")):
+            req = urllib.request.Request(s, headers={"User-Agent": "agnes-proxy-vision/1"})
+            with _opener.open(req, timeout=5) as r:
+                return r.read(VISION_FINGERPRINT_MAX)
+        if os.path.isfile(s):
+            with open(s, "rb") as f:
+                return f.read(VISION_FINGERPRINT_MAX)
     except Exception:
-        return hashlib.sha256(str(url).encode("utf-8", "replace")).hexdigest()[:20]
+        return None
+    return None
+
+
+def _vision_fingerprint(url):
+    """按图片内容算短指纹：同一张图换 data URI/base64 变体/路径/URL 也能命中缓存。
+
+    拿不到内容时退回原 URL 字符串哈希，保证不缓存解析失败。
+    """
+    raw = _image_bytes_for_hash(url)
+    if raw:
+        return hashlib.sha256(raw).hexdigest()[:20]
+    return hashlib.sha256(str(url).encode("utf-8", "replace")).hexdigest()[:20]
 
 
 def _vision_describe_one(image_url, headers):
@@ -601,8 +683,11 @@ def _vision_describe_urls(urls, headers):
             continue
         d = _vision_describe_one(u, headers)
         if d is None:
-            # 理解失败也要给出占位，保证主流程继续走直连
-            d = "[图片内容无法解析]"
+            # 失败不写入缓存：否则模型按提示重新截图后命中同一条失败缓存，永远读不到图。
+            # 给可执行指令而非"无法解析"死结论，让主模型重新取图而不是盲猜。
+            log("vision describe failed -> inject retry hint (not cached): %s" % fp)
+            descs.append(VISION_FAIL_MSG)
+            continue
         VISION_CACHE[fp] = d
         while len(VISION_CACHE) > VISION_CACHE_MAX:
             VISION_CACHE.popitem(last=False)
@@ -1409,12 +1494,15 @@ class Handler(BaseHTTPRequestHandler):
                 st = calls[idx]
                 name, args = st["name"], st["args"]
                 if name in ns_map:
-                    item = {"id": st["item_id"], "type": "namespace", "call_id": st["id"],
-                            "name": ns_map[name], "tool_name": name.split("__", 1)[1],
+                    # 保持标准 function_call 形态，只注入 namespace 字段供 Codex 派发
+                    item = {"id": st["item_id"], "type": "function_call", "call_id": st["id"],
+                            "name": name, "namespace": ns_map[name],
+                            "tool_name": name.split("__", 1)[1],
                             "arguments": args, "status": "completed"}
                 else:
                     item = {"id": st["item_id"], "type": "function_call", "call_id": st["id"],
                             "name": name, "arguments": args, "status": "completed"}
+
                 out_slots[st["output_index"]] = item
                 emit({"type": "response.function_call_arguments.done",
                       "item_id": st["item_id"], "output_index": st["output_index"],

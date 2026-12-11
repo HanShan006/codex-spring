@@ -10,7 +10,7 @@
   <img src="https://github.com/HanShan006/codex-spring/actions/workflows/tests.yml/badge.svg" alt="CI">
   <img src="https://img.shields.io/badge/Python-3.8%2B-blue?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Dependencies"><br>
-  <img src="https://img.shields.io/badge/version-0.4.1-orange" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.4.4-orange" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License">
 </p>
 
@@ -114,7 +114,7 @@ flowchart LR
 `spring_proxy.py` 的处理链：
 
 1. `prepass_images()`（有图时）：把图片单独发给 Chat 做一次性理解，描述以文本注入原 input，图片 part 随之消失。覆盖两种形态——用户消息里的图片 part，以及 Codex 桌面端截屏返回的 `function_call_output.output` 数组图片（不处理会被清洗成 `[image omitted]`，模型完全看不到画面）；
-2. `rewrite_request()`：模型名映射、namespace 工具展平、input 清洗、`tool_choice` 修正；
+2. `rewrite_request()`：模型名映射、namespace 工具展平、input 清洗（**reasoning 推理块原样回传**，维持多轮工具调用的推理连续性）、`tool_choice` 修正；
 3. `/v1/responses` 原生直连：工具调用、流式 SSE 全部原生，无需协议转换；
 4. 响应侧：`restore_namespace_calls()` 还原工具调用；限速、退避、断流收尾；产出检测 + 空/计划/承诺回合自动续跑。
 
@@ -132,6 +132,7 @@ flowchart LR
 | `CODEX_SPRING_RETRIES`        | `6`               | 429/5xx 最大重试次数              |
 | `CODEX_SPRING_DEBUG_LOG`      | 空（关闭）             | 设置路径后记录桥接事件 dump            |
 | `CODEX_SPRING_IMAGE_MODE`     | `prepass`         | `prepass`=图片前置理解+直连；`bridge`=旧整会话协议桥 |
+| `CODEX_SPRING_DROP_REASONING` | `0`               | `1`=丢弃推理块（旧行为）；默认原样回传 reasoning 以维持多轮推理连续性 |
 | `CODEX_SPRING_PROXY`          | 跟随系统             | 上游网络出口代理；设为空则直连。解决部分内置代理 TLS 握手 EOF 问题       |
 
 旧版 `AGNES_*` 变量名仍兼容（新名优先）。命令行参数始终优先于环境变量。
