@@ -2,6 +2,26 @@
 
 本项目的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [0.5.0] - 2026-12-14
+
+### Added
+- **桌面控制台首次发布**（`desktop/`）：同进程内嵌代理、启动/停止/重启、Profile 管理、Key 掩码与显式查看、测试连接、Codex 配置事务化同步与回滚、结构化事件总线、实时请求列表与详情展开。
+- **默认浏览器模式（推荐入口）**：`desktop/proxy_ui/run-browser.sh` / `.bat` 启动本地回环 HTTP 服务（`http_host.py`），用默认浏览器打开控制台。仅依赖 Python 3.9+ 标准库，彻底去掉 pywebview / pyobjc / WebView2 等 GUI 依赖与跨平台环境问题。pywebview 独立窗口保留为可选入口，两种入口共用同一套前端与 Host Bridge API。
+- 浏览器模式安全加固：随机 token + HttpOnly cookie 鉴权、仅绑定 127.0.0.1、Host/Origin 回环校验防 DNS rebinding、无 CORS、`X-Frame-Options: DENY`、`Cache-Control: no-store`。
+- `bridge.js` 双宿主适配：自动识别 pywebview 与浏览器 HTTP 两种宿主，业务前端 `app.js` 零改动；后续 SwiftUI WKWebView 可直接加分支复用。
+- 统一 Host Bridge API 与纯静态前端（`desktop/proxy_ui/web/`），pywebview 与后续 SwiftUI WebView 共用同一套契约。
+- `--version` 命令行参数与 `__version__` 常量。
+- 兼容性矩阵、发布清单、行为准则、issue 入口链接配置、`.editorconfig`。
+- 更多协议回归测试：`rewrite_request` 工具合并、图片协议切换、namespace 还原、reasoning_content 保链、续跑耗尽兜底。
+
+### Changed
+- README 接入真实 CI 徽章与仓库地址，补充双入口说明与仓库结构；CI 增加 Python 3.13、手动触发与并发取消，并同时覆盖 CLI 与桌面控制台两套测试。
+
+### Fixed
+- **桌面控制台事件时间线文字重叠**：详情时间线原用四列网格，事件名列固定 64px 且未设溢出裁剪，长事件名（如 `tool.namespaces.flattened`）溢出压到灰色说明列上。改为三列布局，事件名与说明分两行显示、各自省略并带完整 title。
+- **桌面控制台请求详情展开时闪烁、重叠**：原实现在每 300ms 轮询时对整个监控列表做 `innerHTML` 全量重建，展开的详情节点被反复清空、异步重填，导致视觉闪烁与行位置跳动。改为增量渲染——行 DOM 节点按 request_id 复用，详情节点独立保留、仅在请求数据实质变化时刷新，并加异步竞态序号防止旧的详情响应覆盖新内容。经真实浏览器（Chrome headless）验证：轮询 8 次详情节点不被重建、`get_request_detail` 调用次数不变；新事件到达时正常刷新且详情位于行下方不重叠。
+- **桌面控制台并发请求 502（回归 bug）**：重构时把 `bind_runtime()` 放进了 `Handler.handle()`，导致每个请求都重建全局并发 semaphore。Codex 并发发请求时，请求 A 在旧 semaphore 上 `acquire`、返回时却 `release` 到已被请求 B 重建的新 semaphore，抛 `Semaphore released too many times` → 上游明明返回 200 却被改成 502。现在 runtime 只在 `make_server()` 创建 server 时绑定一次（切 profile 走 restart 会重建 server 并重新绑定），每请求的 thread-local 上下文由 `set_request_context()` 设置。新增并发回归测试（8 并发 + 延迟上游），验证全部 200 且 semaphore 不被重建；把 bug 加回后该测试确实复现出 4 个 502。
+
 ## [0.4.4] - 2026-12-11
 
 ### Fixed
@@ -34,16 +54,6 @@
 ### Added
 - `CODEX_SPRING_PROXY` 配置项：指定上游网络出口代理，规避部分内置代理的 TLS 握手 EOF。
 - README / DESIGN / TROUBLESHOOTING / COMPATIBILITY 同步新架构。
-
-## [Unreleased]
-
-### Added
-- `--version` 命令行参数与 `__version__` 常量。
-- 兼容性矩阵、发布清单、行为准则、issue 入口链接配置、`.editorconfig`。
-- 更多协议回归测试：`rewrite_request` 工具合并、图片协议切换、namespace 还原、reasoning_content 保链、续跑耗尽兜底。
-
-### Changed
-- README 接入真实 CI 徽章与仓库地址；CI 增加 Python 3.13、手动触发与并发取消。
 
 ## [0.3.0] - 2026-12-07
 

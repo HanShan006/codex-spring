@@ -10,11 +10,11 @@
   <img src="https://github.com/HanShan006/codex-spring/actions/workflows/tests.yml/badge.svg" alt="CI">
   <img src="https://img.shields.io/badge/Python-3.8%2B-blue?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Dependencies"><br>
-  <img src="https://img.shields.io/badge/version-0.4.4-orange" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.5.0-orange" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License">
 </p>
 
-[快速开始](#-快速开始60-秒) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
+[快速开始](#-快速开始60-秒) · [桌面控制台](desktop/README.md) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
 
 </div>
 
@@ -26,7 +26,9 @@ ChatGPT 桌面端的 Codex 只允许改 `base_url`，SDK 是内置的、改不�
 
 codex-spring 把这些差异挡在本地一层，让上游看到的是它认识的请求，让 Codex 收到的仍是它期望的 Responses SSE。
 
-> **一句话定位**：它不是通用网关。如果你要 N 家供应商路由、虚拟 key、计费和管理面板，请用 [LiteLLM](https://github.com/BerriAI/litellm)。本项目只解决「一个 Codex 桌面端 + 一个上游」这件事，所以能做成单文件、零依赖、双击自启。
+> **一句话定位**：它不是通用网关。如果你要 N 家供应商路由、虚拟 key、计费和管理面板，请用 [LiteLLM](https://github.com/BerriAI/litellm)。本项目只解决「一个 Codex 桌面端 + 一个上游」这件事，所以核心 CLI 能做成单文件、零依赖、双击自启。
+>
+> 需要可视化管理时，可以使用 [`desktop/` 桌面控制台](desktop/README.md)：**默认浏览器模式**启动本地回环页面（Python 3.9+ 标准库即可，无需 pywebview / pyobjc），也保留 pywebview 独立窗口可选入口。支持启动/停止、Profile 管理、Key 掩码、Codex 配置同步和实时请求监控。CLI 与桌面控制台并存，前者仍保持零依赖。浏览器模式带随机 token + HttpOnly cookie 鉴权，仅监听 127.0.0.1 并校验 Host/Origin，防止明文 Key 暴露到局域网。
 
 ## ✨ 它解决什么
 
@@ -95,7 +97,7 @@ experimental_bearer_token = "你的上游APIKey"
 ### 4. 跑测试 / 验证
 
 ```bash
-python3 -m unittest discover -s tests -v   # 16 个离线单测，零第三方依赖
+python3 -m unittest discover -s tests -v   # 25 个离线单测，零第三方依赖
 curl http://127.0.0.1:15721/v1/models -H "Authorization: Bearer $KEY"
 ```
 
@@ -161,14 +163,20 @@ A：不能。超大上下文（>150K）的行为退化、交接摘要复读属�
 
 ```
 codex-spring/
-├── spring_proxy.py          # 全部逻辑：单文件、零依赖
+├── spring_proxy.py          # CLI：全部逻辑单文件、零依赖
+├── desktop/                 # 桌面控制台（浏览器模式默认，pywebview 可选）
+│   ├── README.md            # 控制台使用说明
+│   ├── proxy_core.py        # 内嵌代理核心；协议逻辑与 spring_proxy.py 同源
+│   └── proxy_ui/            # Runtime/事件总线/配置同步/Host Bridge + web/ 纯静态前端 + tests/
 ├── config.example.toml      # Codex 配置模板
 ├── models.example.json      # 模型目录模板（含自动压缩字段）
-├── tests/                   # 离线单测
-├── docs/                    # 设计说明、兼容性矩阵、故障排查
+├── tests/                   # CLI 离线单测
+├── docs/                    # 设计说明、兼容性矩阵、故障排查、发布清单
 ├── examples/                # 开机自启示例
 └── .github/                 # CI、issue / PR 模板
 ```
+
+> **两条入口，一份协议**：`spring_proxy.py` 与 `desktop/proxy_core.py` 的协议清洗逻辑同源——前者是零依赖 CLI 的单文件形态，后者为控制台拆成可观测模块（Runtime、事件总线、配置同步）。修改请求改写/图片前置/续跑等协议行为时，两边必须同步，CI 会各跑一遍测试。
 
 ## 🤝 贡献
 

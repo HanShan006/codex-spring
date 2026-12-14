@@ -1,0 +1,210 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>Codex Spring Console</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <header class="topbar">
+    <div class="brand">
+      <div class="brand-mark">CS</div>
+      <div>
+        <div class="brand-title">Codex Spring Console</div>
+        <div class="brand-sub">本地中转控制台 · 用户配置 · 实时请求监控</div>
+      </div>
+    </div>
+
+    <div class="status-strip">
+      <div class="status-pill" id="statusPill">
+        <span class="status-dot" id="statusDot"></span>
+        <span id="statusText">连接中</span>
+      </div>
+      <div class="meta-item"><span>端口</span><strong id="portText">15721</strong></div>
+      <div class="meta-item"><span>配置</span><strong id="profileText">-</strong></div>
+      <div class="meta-item"><span>模型</span><strong id="modelText">-</strong></div>
+    </div>
+
+    <div class="top-actions">
+      <button class="btn primary" id="btnStart">启动</button>
+      <button class="btn" id="btnStop">停止</button>
+      <button class="btn" id="btnRestart">重启</button>
+      <button class="btn icon" id="btnOpenConfig" title="打开配置目录">目录</button>
+    </div>
+  </header>
+
+  <main class="layout">
+    <section class="panel config-panel">
+      <div class="panel-head">
+        <div>
+          <h2>配置档</h2>
+          <p>Key 只保存在本机控制台配置中，不写入 Codex。</p>
+        </div>
+        <div class="profile-tools">
+          <button class="btn small" id="btnNewProfile">新建</button>
+          <button class="btn small" id="btnCopyProfile">复制</button>
+          <button class="btn small danger" id="btnDeleteProfile">删除</button>
+        </div>
+      </div>
+
+      <div class="profile-list" id="profileList"></div>
+
+      <form class="profile-form" id="profileForm" autocomplete="off">
+        <input type="hidden" id="f_id" />
+
+        <div class="field-row two">
+          <label class="field">
+            <span>显示名称</span>
+            <input id="f_name" type="text" placeholder="Agnes Flash" />
+          </label>
+          <label class="field">
+            <span>厂商预设</span>
+            <select id="f_vendor_preset">
+              <option value="agnes">Agnes</option>
+              <option value="openai">OpenAI-compatible</option>
+              <option value="custom">Custom</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field-row two">
+          <label class="field">
+            <span>Provider 名称</span>
+            <input id="f_provider_name" type="text" placeholder="agnes" />
+          </label>
+          <label class="field">
+            <span>Provider URL</span>
+            <input id="f_provider_url" type="text" placeholder="https://apihub.agnes-ai.com" />
+          </label>
+        </div>
+
+        <label class="field">
+          <span>API Key</span>
+          <div class="key-row">
+            <input id="f_api_key" type="password" placeholder="已保存，留空表示不修改" />
+            <button class="btn small" type="button" id="btnRevealKey">显示</button>
+            <button class="btn small" type="button" id="btnCopyKey">复制</button>
+            <button class="btn small" type="button" id="btnTestKey">测试</button>
+          </div>
+          <small id="keyHint">未设置</small>
+        </label>
+
+        <div class="field-row two">
+          <label class="field">
+            <span>Codex 模型名</span>
+            <input id="f_model_codex" type="text" placeholder="agnes-3.0-flash" />
+          </label>
+          <label class="field">
+            <span>上游模型名</span>
+            <input id="f_model_upstream" type="text" placeholder="agnes-3.0-flash" />
+          </label>
+        </div>
+
+        <div class="field-row two">
+          <label class="field">
+            <span>显示模型名</span>
+            <input id="f_display_name" type="text" placeholder="Agnes 3.0 Flash" />
+          </label>
+          <label class="field">
+            <span>Wire API</span>
+            <select id="f_wire_api">
+              <option value="responses">responses</option>
+              <option value="chat">chat（实验桥接）</option>
+            </select>
+          </label>
+        </div>
+
+        <div class="field-row two">
+          <label class="field">
+            <span>上下文长度</span>
+            <input id="f_context_window" type="number" min="1000" step="1000" />
+          </label>
+          <label class="field">
+            <span>最大输出</span>
+            <input id="f_max_output_tokens" type="number" min="100" step="100" />
+          </label>
+        </div>
+
+        <div class="field-row two">
+          <label class="field">
+            <span>图片模式</span>
+            <select id="f_image_mode">
+              <option value="prepass">prepass（前置理解 + 直连）</option>
+              <option value="bridge">bridge（整体桥接）</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>上游代理</span>
+            <input id="f_upstream_proxy" type="text" placeholder="留空表示直连" />
+          </label>
+        </div>
+
+        <div class="field-row three">
+          <label class="field">
+            <span>最大并发</span>
+            <input id="f_max_concurrent" type="number" min="1" max="16" />
+          </label>
+          <label class="field">
+            <span>最小间隔（秒）</span>
+            <input id="f_min_interval" type="number" min="0" step="0.1" />
+          </label>
+          <label class="field">
+            <span>重试次数</span>
+            <input id="f_retries" type="number" min="1" max="20" />
+          </label>
+        </div>
+
+        <div class="feature-box">
+          <div class="feature-title">协议兼容开关</div>
+          <label><input type="checkbox" id="f_namespace_flatten" /> namespace 展平</label>
+          <label><input type="checkbox" id="f_reasoning_passthrough" /> reasoning 原样回传</label>
+          <label><input type="checkbox" id="f_tool_choice_fix" /> tool_choice 修正</label>
+          <label><input type="checkbox" id="f_vision_prepass" /> 图片前置理解</label>
+          <label><input type="checkbox" id="f_auto_continue" /> 空回合自动续跑</label>
+        </div>
+
+        <div class="form-actions">
+          <button class="btn primary" type="button" id="btnSaveProfile">保存配置</button>
+          <button class="btn accent" type="button" id="btnApplyProfile">保存并应用到 Codex</button>
+        </div>
+      </form>
+    </section>
+
+    <section class="panel monitor-panel">
+      <div class="panel-head monitor-head">
+        <div>
+          <h2>实时请求</h2>
+          <p>每行对应一次 Codex 请求；点击行展开完整链路。</p>
+        </div>
+        <div class="monitor-tools">
+          <button class="btn small" id="btnClearEvents">清空</button>
+          <button class="btn small" id="btnExportEvents">导出 JSONL</button>
+        </div>
+      </div>
+
+      <div class="filters">
+        <button class="chip active" data-filter="all">全部</button>
+        <button class="chip" data-filter="errors">错误</button>
+        <button class="chip" data-filter="429">429</button>
+        <button class="chip" data-filter="slow">慢请求</button>
+        <button class="chip" data-filter="tools">工具调用</button>
+        <input id="searchBox" type="search" placeholder="搜索模型、路径、状态、错误…" />
+      </div>
+
+      <div class="request-table" id="requestTable">
+        <div class="table-head">
+          <span>时间</span><span>状态</span><span>耗时</span><span>Path</span>
+          <span>模型</span><span>Provider</span><span>简述</span>
+        </div>
+        <div id="requestRows"></div>
+      </div>
+    </section>
+  </main>
+
+  <div class="toast" id="toast"></div>
+
+  <script src="bridge.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>
