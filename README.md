@@ -14,7 +14,7 @@
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License">
 </p>
 
-[快速开始](#-快速开始60-秒) · [桌面控制台](desktop/README.md) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
+[快速开始](#-快速开始60-秒) · [桌面控制台](#-桌面控制台不想敲命令就用这个) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
 
 </div>
 
@@ -100,6 +100,37 @@ experimental_bearer_token = "你的上游APIKey"
 python3 -m unittest discover -s tests -v   # 25 个离线单测，零第三方依赖
 curl http://127.0.0.1:15721/v1/models -H "Authorization: Bearer $KEY"
 ```
+
+## 🖥️ 桌面控制台（不想敲命令就用这个）
+
+一个本地网页就能完成代理启停、切换厂商/模型/Key、同步 Codex 配置和实时查看每次请求。**默认浏览器模式只需 Python 3.9+ 标准库，不用 `pip install`**，Windows / macOS / Linux 通用。
+
+```bash
+cd desktop
+./proxy_ui/run-browser.sh          # Windows: proxy_ui\run-browser.bat
+```
+
+终端会打印一个带随机 token 的本地地址并自动打开浏览器：
+
+```text
+控制台   : http://127.0.0.1:15722/?t=xxxxxxxx
+```
+
+首次打开会写入 HttpOnly cookie 并跳到干净地址，token 不留在地址栏。服务只监听 `127.0.0.1`、校验 Host/Origin，带 token 的地址不要外发。
+
+![Codex Spring 桌面控制台界面](assets/console.jpg)
+
+界面分左右两栏：
+
+- **左侧 · 配置**：选/建配置档，填 Provider URL、模型名和 Key（默认掩码，点"显示"才明文），可调并发、限速、重试和协议开关。
+  - 点「测试」验证上游 Key 和 URL 是否可用。
+  - 点「启动」启动内嵌代理（端口 `15721`），「停止」/「重启」同理。
+  - 点「保存并应用到 Codex」把配置事务化写入 `~/.codex/config.toml` 和 `models.json`，失败自动备份回滚；之后**新开 Codex 会话**最稳。
+- **右侧 · 监控**：每次 Codex 请求实时一行（时间 / 状态 / 耗时 / Path / 模型 / Provider / 简述），点击展开事件时间线、请求/响应摘要和原始 JSON；支持按错误、429、慢请求、工具调用过滤和搜索。
+
+Key 只明文存在运行目录的 `profiles.json`（权限 `600`，已 `.gitignore`），Codex 配置里只写 `PROXY_MANAGED`，不写真实 Key。
+
+> 想要独立桌面窗口而非浏览器标签页？先 `python3 -m pip install -r desktop/proxy_ui/requirements.txt`（macOS 原生窗口再加 `pyobjc`），再运行 `desktop/proxy_ui/run.sh`（Windows 用 `.bat`）。两种入口共用同一套前端，功能完全一致。更多实现细节见 [`desktop/proxy_ui/README.md`](desktop/proxy_ui/README.md)。
 
 ## 🔧 工作原理
 
