@@ -2,7 +2,7 @@
 
 本项目的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
-## [0.5.1] - 2026-12-14
+## [0.5.1] - 2026-12-16
 
 ### Added
 - **控制台「还原 Codex」**：一键清除 Codex 登录态、API Key 与代理路由，让 Codex 回到干净的官方未登录状态。调用 `codex logout` 清除系统钥匙串中的 ChatGPT OAuth 凭证并删除 `auth.json`（不再写成 `{}`），`config.toml` 移除 `forced_login_method`、`preferred_auth_method` 以及所有 provider 段的 `experimental_bearer_token` / `env_key`；若存在指向本机中转的 `[model_providers.*]` 段，一并移除该段与顶层 `model` / `model_provider` / `model_catalog_json` 覆盖，恢复官方 ChatGPT 默认模型；若仍有自定义 provider，再写入 `requires_openai_auth = true`；保留其他配置；改前先备份 `config.toml` 与 `auth.json` 到备份目录，写失败自动回滚。对应 Host Bridge 方法 `restore_codex`，前端按钮带二次确认并提示重启 Codex 生效。
