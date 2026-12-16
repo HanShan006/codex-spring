@@ -60,6 +60,7 @@ class ConsoleService:
             "copy_api_key": self._copy_api_key,
             "test_profile": self._test_profile,
             "apply_profile": self._apply_profile,
+            "restore_codex": self._restore_codex,
             "get_events": self._get_events,
             "get_request_detail": self._get_request_detail,
             "clear_events": self._clear_events,
@@ -191,6 +192,20 @@ class ConsoleService:
         )
         # apply_profile() already emits config.applied / config.rolled_back
         return result
+
+    def _restore_codex(self, params):
+        result = self.codex_sync.restore_codex(
+            config_path=self.config_path or None,
+            models_path=self.models_path or None,
+            auth_path=params.get("auth_path") or None,
+        )
+        data = result.get("data") or {}
+        self._audit("restore_codex", ok=bool(result.get("ok")),
+                    removed=data.get("removed"),
+                    logout=data.get("logout"))
+        if not result.get("ok"):
+            raise RuntimeError(result.get("error") or "failed to restore Codex")
+        return data
 
     def _get_config_snippet(self, params):
         profile = self.store.get_profile(params.get("profile_id") or None)

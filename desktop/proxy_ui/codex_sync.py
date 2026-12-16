@@ -7,6 +7,8 @@ import copy
 import json
 import os
 import re
+import shutil
+import subprocess
 import tempfile
 import time
 from typing import Any, Dict, Optional, Tuple
@@ -41,9 +43,23 @@ def _set_assignment(block: str, key: str, value: Any) -> str:
 
 
 def replace_top_assignments(text: str, values: Dict[str, Any]) -> str:
+    """Set top-level keys only (before the first [table] header).
+
+    A missing top-level key must be appended to the top-level block, not to
+    the end of the file: after Restore Codex strips `model` / `model_provider`
+    from the top, appending at EOF lands inside the last [section] (e.g.
+    [memories] got `model = "agnes-3.0-flash"` as a sub-key), so Codex saw no
+    top-level model and kept showing the ChatGPT model after apply.
+    """
+    header = re.search(r'(?m)^\s*\[', text)
+    head = text[:header.start()] if header else text
+    tail = text[header.start():] if header else ""
     for key, value in values.items():
-        text = _set_assignment(text, key, value)
-    return text
+        head = _set_assignment(head, key, value)
+    head = head.rstrip() + "\n"
+    if tail:
+        head += "\n" + tail
+    return head
 
 
 def provider_header(provider_name: str) -> str:
@@ -85,7 +101,8 @@ def upsert_provider_section(text: str, provider_name: str, fields: Dict[str, Any
     return text[:match.start()] + replacement + text[match.end():]
 
 
-def build_config_text(original: str, profile: Dict[str, Any], port: int) -> str:
+def build_config_text(original: str, profile: Dict[str, Any], port: int,
+                      models_path: Optional[str] = None) -> str:
     # No provider section may retain a real key after migration.  The console
     # is the only holder of upstream credentials.
     text = re.sub(
@@ -93,15 +110,22 @@ def build_config_text(original: str, profile: Dict[str, Any], port: int) -> str:
         lambda m: m.group(1) + '"PROXY_MANAGED"',
         original,
     )
-    text = replace_top_assignments(text, {
+    top_values: Dict[str, Any] = {
         "model": profile.get("model_codex") or profile.get("model_upstream"),
         "model_provider": profile.get("provider_name") or "agnes",
-    })
+    }
+    if models_path:
+        # Re-point Codex at the model catalog every time we apply: Restore
+        # Codex removes model_catalog_json, and without it a later apply leaves
+        # Codex on the built-in official catalog (no agnes models listed).
+        top_values["model_catalog_json"] = os.path.abspath(models_path)
+    text = replace_top_assignments(text, top_values)
     provider_fields = {
         "name": profile.get("display_name") or profile.get("name") or "Codex Spring",
         "base_url": "http://127.0.0.1:%d/v1" % int(port),
         "wire_api": profile.get("wire_api") or "responses",
         "experimental_bearer_token": "PROXY_MANAGED",
+        "requires_openai_auth": True,
         "request_max_retries": 4,
         "stream_max_retries": 5,
         "stream_idle_timeout_ms": 300000,
@@ -114,6 +138,142 @@ def validate_config_text(text: str) -> bool:
         parsed = tomllib.loads(text)
         return isinstance(parsed, dict)
     return bool(re.search(r'(?m)^\s*model\s*=', text)) and bool(re.search(r'(?m)^\s*model_provider\s*=', text))
+
+
+# 还原 Codex 时要清掉的认证配置项。这些是「通过 API 登录」/ 同步代理时留下的痕迹：
+# - forced_login_method / preferred_auth_method：强制/偏好 API 登录方式，会让
+#   Codex 永远按 API 模式重建登录态，登出后又被拉回来；
+# - experimental_bearer_token / env_key：provider 段里的明文 key 或 key 引用。
+RESTORE_TOP_AUTH_KEYS = ("forced_login_method", "preferred_auth_method")
+RESTORE_PROVIDER_TOKEN_KEYS = ("experimental_bearer_token", "env_key")
+# 同步代理时写进 config.toml 的路由覆盖项。还原 Codex 时若是代理托管的配置
+# （存在指向本地中转的 [model_providers.*] 段），这些也要一并去掉，否则重新
+# 登录后 Codex 仍显示 agnes 模型、请求仍发往未启动的本地中转，而不是官方模型。
+RESTORE_MANAGED_TOP_KEYS = ("model", "model_provider", "model_catalog_json")
+LOCAL_BASE_URL_RE = re.compile(
+    r'^https?://(?:127\.0\.0\.1|localhost|\[::1\])(?::\d+)?(?:/|$)')
+
+# Codex CLI 0.177+ keeps ChatGPT OAuth credentials in the OS keyring (on macOS
+# the Keychain), NOT in auth.json.  Deleting the file alone is not enough, and
+# writing "{}" is actually harmful: an empty JSON object is parsed as the
+# default ChatGPT auth mode, so `codex login status` keeps reporting
+# "Logged in using ChatGPT".  The only reliable logout is `codex logout`.
+CODEX_BIN_CANDIDATES = (
+    "/Applications/ChatGPT.app/Contents/Resources/codex-cli/CodexCLI.app/Contents/MacOS/codex",
+)
+
+
+def find_codex_bin() -> str:
+    """Locate the codex CLI executable, preferring an explicit CODEX_BIN."""
+    env_bin = os.environ.get("CODEX_BIN") or ""
+    if env_bin and os.path.isfile(env_bin) and os.access(env_bin, os.X_OK):
+        return env_bin
+    found = shutil.which("codex")
+    if found:
+        return found
+    candidates = list(CODEX_BIN_CANDIDATES)
+    candidates.append(os.path.join(
+        os.path.expanduser("~"), "Applications/ChatGPT.app/Contents/Resources/"
+        "codex-cli/CodexCLI.app/Contents/MacOS/codex"))
+    for candidate in candidates:
+        if os.path.isfile(candidate) and os.access(candidate, os.X_OK):
+            return candidate
+    return ""
+
+
+def strip_auth_settings(text: str) -> Tuple[str, Dict[str, int]]:
+    """Remove login-method overrides and provider API key lines from config.toml."""
+    removed = {"top_keys": 0, "provider_tokens": 0}
+    out = []
+    for line in text.splitlines(keepends=True):
+        match = re.match(r'^\s*([A-Za-z0-9_-]+)\s*=', line)
+        key = match.group(1) if match else None
+        if key in RESTORE_TOP_AUTH_KEYS:
+            removed["top_keys"] += 1
+            continue
+        if key in RESTORE_PROVIDER_TOKEN_KEYS:
+            removed["provider_tokens"] += 1
+            continue
+        out.append(line)
+    cleaned = "".join(out)
+    cleaned = re.sub(r'\n{3,}', '\n\n', cleaned)
+    return cleaned, removed
+
+
+def _is_local_base_url(block: str) -> bool:
+    match = re.search(r'(?m)^\s*base_url\s*=\s*"([^"]+)"', block)
+    if not match:
+        return False
+    return bool(LOCAL_BASE_URL_RE.match(match.group(1).strip()))
+
+
+def strip_managed_settings(text: str) -> Tuple[str, Dict[str, Any]]:
+    """Remove proxy-managed routing so a re-login uses the official OpenAI provider.
+
+    Only acts when config.toml actually points at a local proxy
+    ([model_providers.*] with a 127.0.0.1 / localhost base_url), so a pure
+    official config keeps its own model/provider choices:
+      - drop every [model_providers.*] section whose base_url is loopback;
+      - drop top-level model / model_provider / model_catalog_json, which the
+        console overwrote during sync (leaving them would keep Codex on the
+        agnes model and route requests to a stopped local proxy).
+    """
+    removed: Dict[str, Any] = {"local_providers": 0, "model_keys": 0}
+    pattern = re.compile(
+        r'(?ms)^\[model_providers\.(?:"[^"]+"|[A-Za-z0-9_.-]+)\]\s*$\n?.*?(?=^\[|\Z)'
+    )
+    pieces = []
+    pos = 0
+    for match in pattern.finditer(text):
+        block = match.group(0)
+        if _is_local_base_url(block):
+            pieces.append(text[pos:match.start()])
+            pos = match.end()
+            removed["local_providers"] += 1
+    if removed["local_providers"] == 0:
+        return text, removed
+    pieces.append(text[pos:])
+    text = "".join(pieces)
+
+    header = re.search(r'(?m)^\[', text)
+    head = text[:header.start()] if header else text
+    tail = text[header.start():] if header else ""
+    kept = []
+    for line in head.splitlines(keepends=True):
+        key_match = re.match(r'^\s*([A-Za-z0-9_-]+)\s*=', line)
+        if key_match and key_match.group(1) in RESTORE_MANAGED_TOP_KEYS:
+            removed["model_keys"] += 1
+            continue
+        kept.append(line)
+    text = "".join(kept) + tail
+    text = re.sub(r'\n{3,}', '\n\n', text)
+    return text, removed
+
+
+def ensure_openai_auth_required(text: str) -> Tuple[str, bool]:
+    """Make the active provider require OpenAI auth again.
+
+    After dropping experimental_bearer_token/env_key, a custom provider such as
+    [model_providers.agnes] with no requires_openai_auth key reports
+    requiresOpenaiAuth=false to app-server, so Codex Desktop skips the login
+    screen and opens straight into the app ("looks logged in").  Setting
+    requires_openai_auth = true on that provider restores the normal
+    "not logged in -> show login flow" behavior without adding any credential.
+    """
+    top = re.split(r'(?m)^\s*\[', text, maxsplit=1)[0]
+    match = re.search(r'(?m)^\s*model_provider\s*=\s*"([^"]+)"', top)
+    if not match:
+        return text, False
+    provider = match.group(1)
+    block_match = find_provider_block(text, provider)
+    if block_match is None:
+        return text, False
+    header = provider_header(provider)
+    block = block_match.group(3) or ""
+    block = _set_assignment(block, "requires_openai_auth", True)
+    replacement = header + "\n" + block.rstrip() + "\n\n"
+    updated = text[:block_match.start()] + replacement + text[block_match.end():]
+    return updated, True
 
 
 def _reasoning_levels(profile: Dict[str, Any]):
@@ -235,7 +395,7 @@ class CodexSync:
         backup_file(models_path, self.backup_dir)
 
         try:
-            new_config = build_config_text(old_config, profile, port)
+            new_config = build_config_text(old_config, profile, port, models_path)
             if not validate_config_text(new_config):
                 raise ValueError("generated config.toml failed validation")
             old_models_doc = json.loads(old_models)
@@ -285,6 +445,140 @@ class CodexSync:
                          "rollback_errors": rollback_errors},
             })
             return {"ok": False, "error": str(exc), "rollback_errors": rollback_errors}
+
+    @staticmethod
+    def _run_codex_logout(codex_home: str, codex_bin: Optional[str]) -> Dict[str, Any]:
+        """Run `codex logout` to purge OAuth credentials stored in the OS keyring.
+
+        codex_bin semantics:
+          - None: auto-detect, but only when operating on the real ~/.codex
+            (tests and custom homes must never wipe the user's real keychain).
+          - "": explicitly skip (useful in tests).
+          - any path: execute that binary.
+        """
+        if codex_bin == "":
+            return {"ok": False, "skipped": True, "reason": "disabled"}
+        binary = codex_bin or ""
+        if not binary:
+            if os.path.realpath(codex_home) != os.path.realpath(DEFAULT_CODEX_DIR):
+                return {"ok": False, "skipped": True, "reason": "non-default codex home"}
+            binary = find_codex_bin()
+        if not binary or not os.path.isfile(binary):
+            return {"ok": False, "skipped": True, "reason": "codex cli not found"}
+        env = dict(os.environ)
+        env["CODEX_HOME"] = codex_home
+        try:
+            proc = subprocess.run([binary, "logout"], env=env, capture_output=True,
+                                  text=True, timeout=20)
+        except Exception as exc:
+            return {"ok": False, "skipped": False, "reason": str(exc), "bin": binary}
+        output = ((proc.stdout or "").strip() or (proc.stderr or "").strip())
+        return {
+            "ok": proc.returncode == 0,
+            "skipped": False,
+            "returncode": proc.returncode,
+            "message": output[:200],
+            "bin": binary,
+        }
+
+    def restore_codex(self, config_path: Optional[str] = None,
+                      models_path: Optional[str] = None,
+                      auth_path: Optional[str] = None,
+                      codex_bin: Optional[str] = None) -> Dict[str, Any]:
+        """Clear login state, API-key settings and proxy routing so Codex returns
+        to its clean, logged-out official state.
+
+        - config.toml: drop forced_login_method / preferred_auth_method and every
+          experimental_bearer_token / env_key assignment; if the config points at
+          a local proxy provider, also drop those [model_providers.*] sections and
+          the top-level model / model_provider / model_catalog_json overrides so
+          the next login uses the official ChatGPT models instead of agnes.
+          Then set requires_openai_auth = true on the active provider (if one
+          remains) so Codex asks for login again instead of skipping the screen.
+        - run `codex logout`: purge ChatGPT OAuth credentials from the OS keyring
+          (Codex CLI 0.177+ stores them there, not in auth.json).
+        - auth.json: delete the file.  Writing "{}" is NOT logged-out: Codex
+          parses an empty object as the default ChatGPT auth mode and keeps
+          reporting "Logged in using ChatGPT".
+        Both files are backed up first; on failure the originals are restored.
+        """
+        config_path, _ = self._paths(config_path, models_path)
+        codex_home = os.path.dirname(os.path.abspath(config_path))
+        auth_path = auth_path or os.path.join(codex_home, "auth.json")
+
+        config_existed = os.path.exists(config_path)
+        auth_existed = os.path.exists(auth_path)
+        old_config = ""
+        old_auth = ""
+        try:
+            if config_existed:
+                with open(config_path, "r", encoding="utf-8") as fh:
+                    old_config = fh.read()
+            if auth_existed:
+                with open(auth_path, "r", encoding="utf-8") as fh:
+                    old_auth = fh.read()
+        except Exception as exc:
+            return {"ok": False, "error": "cannot read Codex config: %s" % exc}
+
+        backups: Dict[str, str] = {}
+        if config_existed:
+            backups["config"] = backup_file(config_path, self.backup_dir)
+        if auth_existed:
+            backups["auth"] = backup_file(auth_path, self.backup_dir)
+
+        try:
+            new_config, removed = strip_auth_settings(old_config)
+            new_config, managed = strip_managed_settings(new_config)
+            removed.update(managed)
+            new_config, auth_required = ensure_openai_auth_required(new_config)
+            removed["requires_openai_auth_set"] = 1 if auth_required else 0
+            if new_config.strip() and not validate_config_text(new_config):
+                raise ValueError("generated config.toml failed validation")
+            _atomic_write(config_path, new_config)
+        except Exception as exc:
+            try:
+                if config_existed:
+                    _atomic_write(config_path, old_config)
+                if auth_existed:
+                    _atomic_write(auth_path, old_auth, mode=0o600)
+            except Exception:
+                pass
+            return {"ok": False, "error": str(exc)}
+
+        logout = self._run_codex_logout(codex_home, codex_bin)
+        try:
+            # `codex logout` normally removes auth.json itself; ensure it is gone
+            # even when the CLI is missing or the logout call failed.
+            if os.path.exists(auth_path):
+                os.remove(auth_path)
+        except Exception as exc:
+            try:
+                if config_existed:
+                    _atomic_write(config_path, old_config)
+                if auth_existed:
+                    _atomic_write(auth_path, old_auth, mode=0o600)
+            except Exception:
+                pass
+            return {"ok": False, "error": "cannot remove auth.json: %s" % exc}
+
+        data = {
+            "config_path": config_path,
+            "auth_path": auth_path,
+            "removed": removed,
+            "requires_openai_auth": auth_required,
+            "auth_reset": True,
+            "auth_removed": not os.path.exists(auth_path),
+            "logout": logout,
+            "backups": backups,
+        }
+        self.event_bus.emit({
+            "type": "config.restored",
+            "level": "info",
+            "status": "success",
+            "message": "Codex login state and API key settings cleared",
+            "data": data,
+        })
+        return {"ok": True, "data": data}
 
     @staticmethod
     def config_snippet(profile: Dict[str, Any], port: int) -> str:

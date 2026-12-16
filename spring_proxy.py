@@ -34,11 +34,11 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import OrderedDict
+from collections import OrderedDict, deque
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
-__version__ = "0.5.0"
+__version__ = "0.5.1"
 
 UPSTREAM = os.environ.get("CODEX_SPRING_UPSTREAM", "https://apihub.agnes-ai.com").rstrip("/")
 DEFAULT_MODEL = os.environ.get("CODEX_SPRING_MODEL", "agnes-3.0-flash")
@@ -133,13 +133,18 @@ _stats = {"requests": 0, "mapped_models": 0, "flattened_tools": 0, "errors": 0}
 def _env(new, old, default):
     return os.environ.get(new, os.environ.get(old, default))
 
-RATE_MIN_INTERVAL = float(_env("CODEX_SPRING_MIN_INTERVAL", "AGNES_MIN_INTERVAL", "1.5"))
-RATE_MAX_CONCURRENT = int(_env("CODEX_SPRING_MAX_CONCURRENT", "AGNES_MAX_CONCURRENT", "2"))
+# Agnes 免费档文本模型 10 RPM（Enterprise 20 RPM）。默认留 1 次余量：
+# 60 秒滑动窗口内最多 9 次上游请求；min_interval 6.5s 同时兜底平滑间隔。
+RATE_MIN_INTERVAL = float(_env("CODEX_SPRING_MIN_INTERVAL", "AGNES_MIN_INTERVAL", "6.5"))
+RATE_MAX_CONCURRENT = int(_env("CODEX_SPRING_MAX_CONCURRENT", "AGNES_MAX_CONCURRENT", "1"))
+RATE_RPM_LIMIT = int(_env("CODEX_SPRING_RPM_LIMIT", "AGNES_RPM_LIMIT", "9"))  # <=0 关闭
+RATE_RPM_WINDOW = 60.0
 RATE_MAX_RETRIES = int(_env("CODEX_SPRING_RETRIES", "AGNES_RETRIES", "6"))
 
 _rate_lock = threading.Lock()
 _rate_last = [0.0]
 _rate_slots = threading.BoundedSemaphore(RATE_MAX_CONCURRENT)
+_rpm_times = deque()   # 滑动窗口内已发出的上游请求时间戳(monotonic)
 
 # 全局冷却（借鉴 litellm 的 provider cooldown）：一旦撞 429，所有并发请求
 # 一齐暂停到冷却期结束，避免重试风暴轮流撞限流。
@@ -172,16 +177,30 @@ def _parse_retry_after(v):
 
 
 def _rate_acquire():
-    """取一个并发槽位，并保证与上一次请求间隔 >= RATE_MIN_INTERVAL。"""
+    """取一个并发槽位，并保证最小间隔与 RPM 滑动窗口。
+
+    - RATE_MIN_INTERVAL：与上一次请求的最小间隔；
+    - RATE_RPM_LIMIT / RATE_RPM_WINDOW：60 秒内最多 N 次上游请求
+      （Agnes 免费档 10 RPM，默认 9 次留余量）。
+    """
     _rate_slots.acquire()
     while True:
         with _rate_lock:
-            wait = RATE_MIN_INTERVAL - (time.monotonic() - _rate_last[0])
-            cd = _cooldown_until[0] - time.monotonic()
+            now = time.monotonic()
+            wait = RATE_MIN_INTERVAL - (now - _rate_last[0])
+            cd = _cooldown_until[0] - now
             if cd > 0:
                 wait = max(wait, cd)
+            if RATE_RPM_LIMIT > 0 and RATE_RPM_WINDOW > 0:
+                horizon = now - RATE_RPM_WINDOW
+                while _rpm_times and _rpm_times[0] <= horizon:
+                    _rpm_times.popleft()
+                if len(_rpm_times) >= RATE_RPM_LIMIT:
+                    wait = max(wait, _rpm_times[0] + RATE_RPM_WINDOW - now + 0.05)
             if wait <= 0:
-                _rate_last[0] = time.monotonic()
+                _rate_last[0] = now
+                if RATE_RPM_LIMIT > 0 and RATE_RPM_WINDOW > 0:
+                    _rpm_times.append(now)
                 return
         time.sleep(min(wait, 0.5))
 
@@ -194,22 +213,39 @@ def _open_with_ratelimit(req, what):
     """带限速与 429/5xx 退避重试的上游请求。
 
     重试发生在代理层，Codex 完全无感，不消耗它的 retry 预算；
-    优先遵守 Retry-After 头，否则指数退避 2s→4s→8s…上限 30s。
+    优先遵守 Retry-After 头，否则：
+    - 429：10s→20s→40s…（上限 60s），匹配 Agnes 免费档 10 RPM 限流窗口；
+    - 5xx/网络错误：2s→4s→8s…（上限 60s）。
+
+    每次重试都用原始 url/data/method/headers 重建 Request：urllib 的
+    ProxyHandler 会原地改写 Request（type/selector/host），复用同一个
+    对象会让后续重试退化成明文绝对 URL 请求（不再 CONNECT/TLS），
+    上游甚至把它当 GET 返回 404（Invalid URL (GET /v1/...)）。
     """
-    backoff = 2.0
+    url = req.full_url
+    body = req.data
+    method = req.get_method()
+    base_headers = dict(req.headers)
+    for k, v in getattr(req, "unredirected_hdrs", {}).items():
+        base_headers.setdefault(k, v)
+
+    err_backoff = 2.0
+    rate_backoff = 10.0
     last_err = None
     for attempt in range(1, RATE_MAX_RETRIES + 1):
         _rate_acquire()
+        attempt_req = urllib.request.Request(
+            url, data=body, headers=dict(base_headers), method=method)
         try:
-            return _opener.open(req, timeout=300)
+            return _opener.open(attempt_req, timeout=300)
         except urllib.error.HTTPError as e:
             last_err = e
-            body = b""
+            err_body = b""
             try:
-                body = e.read()
+                err_body = e.read()
             except Exception:
                 pass
-            e._agnes_body = body  # 供调用方返回错误体
+            e._agnes_body = err_body  # 供调用方返回错误体
             retryable = e.code == 429 or e.code >= 500
             if not retryable:
                 raise
@@ -217,22 +253,29 @@ def _open_with_ratelimit(req, what):
             delay = _parse_retry_after(ra)
             if delay is None:
                 # 指数退避 + 随机抖动（litellm 同款），防止多线程重试同步撞车
-                delay = backoff * (1.0 + random.uniform(0, 0.25))
-            delay = max(0.5, min(delay, 30.0))
+                if e.code == 429:
+                    delay = rate_backoff * (1.0 + random.uniform(0, 0.25))
+                else:
+                    delay = err_backoff * (1.0 + random.uniform(0, 0.25))
+            delay = max(0.5, min(delay, 60.0))
             if e.code == 429:
+                rate_backoff = min(rate_backoff * 2, 60.0)
                 # 全局冷却：并发中的其它请求也一并暂停（litellm cooldown）
                 with _rate_lock:
                     _cooldown_until[0] = time.monotonic() + delay
                 log("429 -> global cooldown %.1fs" % delay)
+            else:
+                err_backoff = min(err_backoff * 2, 60.0)
             log("%s -> HTTP %d (retry %d/%d in %.1fs)" % (what, e.code, attempt, RATE_MAX_RETRIES, delay))
         except urllib.error.URLError as e:
             last_err = e
-            delay = backoff
+            delay = err_backoff * (1.0 + random.uniform(0, 0.25))
+            err_backoff = min(err_backoff * 2, 60.0)
+            delay = max(0.5, min(delay, 60.0))
             log("%s -> network error: %r (retry %d/%d in %.1fs)" % (what, e.reason if hasattr(e, "reason") else e, attempt, RATE_MAX_RETRIES, delay))
         finally:
             _rate_release()
         time.sleep(delay)
-        backoff = min(backoff * 2, 30.0)
     raise last_err
 
 

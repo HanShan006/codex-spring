@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from collections import OrderedDict
 from dataclasses import dataclass, field
+import threading
 import time
 from typing import Any, Dict
 
@@ -45,8 +46,9 @@ class Runtime:
     display_name: str = ""
     port: int = 15721
     image_mode: str = "prepass"
-    max_concurrent: int = 2
-    min_interval: float = 1.5
+    max_concurrent: int = 1
+    min_interval: float = 6.5
+    rpm_limit: int = 9
     retries: int = 6
     upstream_proxy: str = ""
     features: Dict[str, bool] = field(default_factory=lambda: dict(DEFAULT_FEATURES))
@@ -61,6 +63,9 @@ class Runtime:
         "errors": 0,
     })
     started_at: float = field(default_factory=time.time)
+    # 一代 runtime 一个停止信号。controller.stop() set 它，让所有在途请求的
+    # 自动续跑 / 429 重试 / 限速等待都能被中断，而不是等它们自己耗尽次数。
+    stop_event: threading.Event = field(default_factory=threading.Event)
 
     @classmethod
     def from_profile(cls, profile: Dict[str, Any], event_bus: Any = None, port: int = 15721) -> "Runtime":
@@ -81,8 +86,9 @@ class Runtime:
             display_name=profile.get("display_name") or profile.get("name") or model_upstream,
             port=port,
             image_mode=profile.get("image_mode", "prepass"),
-            max_concurrent=int(profile.get("max_concurrent", 2)),
-            min_interval=float(profile.get("min_interval", 1.5)),
+            max_concurrent=int(profile.get("max_concurrent", 1)),
+            min_interval=float(profile.get("min_interval", 6.5)),
+            rpm_limit=int(profile.get("rpm_limit", 9)),
             retries=int(profile.get("retries", 6)),
             upstream_proxy=profile.get("upstream_proxy") or "",
             features=features,

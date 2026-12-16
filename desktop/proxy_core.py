@@ -31,7 +31,8 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from collections import OrderedDict
+import weakref
+from collections import OrderedDict, deque
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
@@ -133,13 +134,18 @@ _lock = threading.Lock()
 _stats = {"requests": 0, "mapped_models": 0, "flattened_tools": 0, "errors": 0}
 
 # ---- 速率控制：避免触发 Agnes 429 ----
-RATE_MIN_INTERVAL = float(os.environ.get("AGNES_MIN_INTERVAL", "1.5"))   # 两次上游请求的最小间隔(秒)
-RATE_MAX_CONCURRENT = int(os.environ.get("AGNES_MAX_CONCURRENT", "2"))   # 上游最大并发
+# Agnes 免费档文本模型 10 RPM（Enterprise 20 RPM）。默认留 1 次余量：
+# 60 秒滑动窗口内最多 9 次上游请求；min_interval 6.5s 同时兜底平滑间隔。
+RATE_MIN_INTERVAL = float(os.environ.get("AGNES_MIN_INTERVAL", "6.5"))   # 两次上游请求的最小间隔(秒)
+RATE_MAX_CONCURRENT = int(os.environ.get("AGNES_MAX_CONCURRENT", "1"))   # 上游最大并发
+RATE_RPM_LIMIT = int(os.environ.get("AGNES_RPM_LIMIT", "9"))             # 60s 滑动窗口上限(<=0 关闭)
+RATE_RPM_WINDOW = 60.0                                                   # 滑动窗口(秒)
 RATE_MAX_RETRIES = int(os.environ.get("AGNES_RETRIES", "6"))             # 429/5xx 最大重试次数
 
 _rate_lock = threading.Lock()
 _rate_last = [0.0]
 _rate_slots = threading.BoundedSemaphore(RATE_MAX_CONCURRENT)
+_rpm_times = deque()   # 滑动窗口内已发出的上游请求时间戳(monotonic)
 
 # 全局冷却（借鉴 litellm 的 provider cooldown）：一旦撞 429，所有并发请求
 # 一齐暂停到冷却期结束，避免重试风暴轮流撞限流。
@@ -171,6 +177,59 @@ _request_counter = 0
 _request_counter_lock = threading.Lock()
 
 
+class ProxyStopped(Exception):
+    """代理已停止：在途请求必须立刻放弃，不再向上游发新请求。"""
+
+
+# 记录所有正在被读取的上游响应。weakref 让读完后的 resp 自动出集合，
+# controller.stop() 遍历它主动 close()，打断阻塞在 resp.read() 的 handler。
+_active_responses = weakref.WeakSet()
+_active_responses_lock = threading.Lock()
+
+
+def _track_resp(resp):
+    with _active_responses_lock:
+        _active_responses.add(resp)
+    return resp
+
+
+def close_all_upstream_responses():
+    """供 controller.stop() 调用：关闭所有在途上游响应，打断 read() 阻塞。"""
+    with _active_responses_lock:
+        resps = list(_active_responses)
+    for resp in resps:
+        try:
+            resp.close()
+        except Exception:
+            pass
+    return len(resps)
+
+
+def current_stop_event():
+    """当前请求所属那一代 runtime 的停止信号（CLI 独立运行时为 None）。"""
+    rt = getattr(_thread_ctx, "runtime", None) or CURRENT_RUNTIME
+    return getattr(rt, "stop_event", None)
+
+
+def _is_stopped():
+    ev = current_stop_event()
+    return bool(ev is not None and ev.is_set())
+
+
+def _sleep_or_stop(seconds):
+    """可中断睡眠。返回 True 表示期间代理被停止，调用方应立即放弃。"""
+    ev = current_stop_event()
+    if ev is None:
+        time.sleep(seconds)
+        return False
+    return bool(ev.wait(seconds))
+
+
+def _raise_if_stopped():
+    if _is_stopped():
+        raise ProxyStopped("proxy stopped while request in flight")
+
+
 def _new_request_id():
     global _request_counter
     with _request_counter_lock:
@@ -184,6 +243,7 @@ def bind_runtime(rt):
     global CURRENT_RUNTIME, FORCE_CHAT_BRIDGE, UPSTREAM, DEFAULT_MODEL, MODEL_ALIASES
     global DROP_REASONING, KEEP_BRIDGE_REASONING, IMAGE_MODE, VISION_CACHE
     global RATE_MIN_INTERVAL, RATE_MAX_CONCURRENT, RATE_MAX_RETRIES
+    global RATE_RPM_LIMIT, RATE_RPM_WINDOW, _rpm_times
     global UPSTREAM_PROXY, _opener, _cooldown_until, _rate_last, _rate_slots
     global _stats, AUTO_CONTINUE_MAX
 
@@ -198,6 +258,8 @@ def bind_runtime(rt):
     VISION_CACHE = rt.vision_cache
     RATE_MIN_INTERVAL = float(rt.min_interval)
     RATE_MAX_CONCURRENT = max(1, int(rt.max_concurrent))
+    RATE_RPM_LIMIT = int(getattr(rt, "rpm_limit", 9) or 0)
+    RATE_RPM_WINDOW = 60.0
     RATE_MAX_RETRIES = max(1, int(rt.retries))
     UPSTREAM_PROXY = rt.upstream_proxy or None
     AUTO_CONTINUE_MAX = rt.auto_continue_max
@@ -210,6 +272,7 @@ def bind_runtime(rt):
     _cooldown_until = [float(rt.cooldown_until or 0.0)]
     _rate_last = [0.0]
     _rate_slots = threading.BoundedSemaphore(RATE_MAX_CONCURRENT)
+    _rpm_times = deque()
     _stats = rt.stats
 
 
@@ -226,6 +289,7 @@ def set_request_context(runtime, request_id, method, path, event_bus=None):
     _thread_ctx.response_code = None
     _thread_ctx.data = {}
     _thread_ctx.finished = False
+    _thread_ctx.rate_slots = None
 
 
 def emit_event(event_type, status="", message="", data=None, level="info", duration_ms=None):
@@ -317,38 +381,100 @@ def _parse_retry_after(v):
 
 
 def _rate_acquire():
-    """取一个并发槽位，并保证与上一次请求间隔 >= RATE_MIN_INTERVAL。"""
-    _rate_slots.acquire()
+    """取一个并发槽位，并保证请求间隔与 RPM 滑动窗口。
+
+    双重限制：
+    - RATE_MIN_INTERVAL：与上一次请求的最小间隔（平滑请求节奏）；
+    - RATE_RPM_LIMIT / RATE_RPM_WINDOW：60 秒内最多 N 次上游请求
+      （Agnes 免费档 10 RPM，默认 9 次留余量）。
+
+    停止信号可在等槽位与等间隔两处中断；槽位绑定到当前线程，避免旧代
+    handler 在 restart 后把 release 落到新代的 semaphore（跨代释放 502）。
+    """
+    ev = current_stop_event()
+    if ev is not None and ev.is_set():
+        raise ProxyStopped("proxy stopped before rate acquire")
+    slots = _rate_slots
+    if ev is None:
+        slots.acquire()
+    else:
+        while not slots.acquire(timeout=0.2):
+            if ev.is_set():
+                raise ProxyStopped("proxy stopped while waiting for rate slot")
+    _thread_ctx.rate_slots = slots
     while True:
+        if ev is not None and ev.is_set():
+            slots.release()
+            _thread_ctx.rate_slots = None
+            raise ProxyStopped("proxy stopped while waiting for rate interval")
         with _rate_lock:
-            wait = RATE_MIN_INTERVAL - (time.monotonic() - _rate_last[0])
-            cd = _cooldown_until[0] - time.monotonic()
+            now = time.monotonic()
+            wait = RATE_MIN_INTERVAL - (now - _rate_last[0])
+            cd = _cooldown_until[0] - now
             if cd > 0:
                 wait = max(wait, cd)
+            if RATE_RPM_LIMIT > 0 and RATE_RPM_WINDOW > 0:
+                horizon = now - RATE_RPM_WINDOW
+                while _rpm_times and _rpm_times[0] <= horizon:
+                    _rpm_times.popleft()
+                if len(_rpm_times) >= RATE_RPM_LIMIT:
+                    wait = max(wait, _rpm_times[0] + RATE_RPM_WINDOW - now + 0.05)
             if wait <= 0:
-                _rate_last[0] = time.monotonic()
+                _rate_last[0] = now
+                if RATE_RPM_LIMIT > 0 and RATE_RPM_WINDOW > 0:
+                    _rpm_times.append(now)
                 return
-        time.sleep(min(wait, 0.5))
+        if _sleep_or_stop(min(wait, 0.5)):
+            slots.release()
+            _thread_ctx.rate_slots = None
+            raise ProxyStopped("proxy stopped while waiting for rate interval")
 
 
 def _rate_release():
-    _rate_slots.release()
+    slots = getattr(_thread_ctx, "rate_slots", None) or _rate_slots
+    _thread_ctx.rate_slots = None
+    try:
+        slots.release()
+    except ValueError:
+        # 旧代 semaphore 已重建时的最后防线：绝不因重复 release 把上游 200 变 502
+        log("WARNING: stale semaphore release ignored")
 
 
 def _open_with_ratelimit(req, what):
     """带限速与 429/5xx 退避重试的上游请求。
 
     重试发生在代理层，Codex 完全无感，不消耗它的 retry 预算；
-    优先遵守 Retry-After 头，否则指数退避 2s→4s→8s…上限 30s。
+    优先遵守 Retry-After 头，否则：
+    - 429：10s→20s→40s…（上限 60s），匹配 Agnes 免费档 10 RPM 限流窗口；
+    - 5xx/网络错误：2s→4s→8s…（上限 60s）。
+
+    每次重试都用原始 url/data/method/headers 重建 Request：urllib 的
+    ProxyHandler 会原地改写 Request（type/selector/host），复用同一个
+    对象会让后续重试退化成明文绝对 URL 请求（不再 CONNECT/TLS），
+    上游甚至把它当 GET 返回 404（Invalid URL (GET /v1/...)）。
     """
-    backoff = 2.0
+    url = req.full_url
+    body = req.data
+    method = req.get_method()
+    base_headers = dict(req.headers)
+    for k, v in getattr(req, "unredirected_hdrs", {}).items():
+        base_headers.setdefault(k, v)
+
+    err_backoff = 2.0
+    rate_backoff = 10.0
     last_err = None
     for attempt in range(1, RATE_MAX_RETRIES + 1):
+        _raise_if_stopped()
         _rate_acquire()
         attempt_t0 = time.monotonic()
         emit_event("upstream.attempt.started", "running", what, {"attempt": attempt, "target": what})
+        attempt_req = urllib.request.Request(
+            url, data=body, headers=dict(base_headers), method=method)
         try:
-            resp = _opener.open(req, timeout=300)
+            resp = _track_resp(_opener.open(attempt_req, timeout=300))
+            if _is_stopped():
+                resp.close()
+                raise ProxyStopped("proxy stopped after upstream opened")
             emit_event("upstream.attempt.finished", "success", "upstream %s" % getattr(resp, "status", "ok"), {
                 "attempt": attempt,
                 "response_code": getattr(resp, "status", None),
@@ -356,15 +482,15 @@ def _open_with_ratelimit(req, what):
             return resp
         except urllib.error.HTTPError as e:
             last_err = e
-            body = b""
+            err_body = b""
             try:
-                body = e.read()
+                err_body = e.read()
             except Exception:
                 pass
-            e._agnes_body = body  # 供调用方返回错误体
+            e._agnes_body = err_body  # 供调用方返回错误体
             emit_event("upstream.attempt.finished", "rate_limited" if e.code == 429 else "upstream_error",
-                       "upstream HTTP %d" % e.code,
-                       {"attempt": attempt, "response_code": e.code, "error_body": body[:500].decode("utf-8", "replace")},
+                       "upstream HTTP %d" % e.code, {"attempt": attempt, "response_code": e.code,
+                       "error_body": err_body[:500].decode("utf-8", "replace")},
                        level="warn" if e.code == 429 else "error",
                        duration_ms=int((time.monotonic() - attempt_t0) * 1000))
             retryable = e.code == 429 or e.code >= 500
@@ -374,18 +500,26 @@ def _open_with_ratelimit(req, what):
             delay = _parse_retry_after(ra)
             if delay is None:
                 # 指数退避 + 随机抖动（litellm 同款），防止多线程重试同步撞车
-                delay = backoff * (1.0 + random.uniform(0, 0.25))
-            delay = max(0.5, min(delay, 30.0))
+                if e.code == 429:
+                    delay = rate_backoff * (1.0 + random.uniform(0, 0.25))
+                else:
+                    delay = err_backoff * (1.0 + random.uniform(0, 0.25))
+            delay = max(0.5, min(delay, 60.0))
             if e.code == 429:
+                rate_backoff = min(rate_backoff * 2, 60.0)
                 # 全局冷却：并发中的其它请求也一并暂停（litellm cooldown）
                 with _rate_lock:
                     _cooldown_until[0] = time.monotonic() + delay
                 log("429 -> global cooldown %.1fs" % delay)
                 emit_event("retry.429", "rate_limited", "global cooldown", {"attempt": attempt, "delay": delay}, level="warn")
+            else:
+                err_backoff = min(err_backoff * 2, 60.0)
             log("%s -> HTTP %d (retry %d/%d in %.1fs)" % (what, e.code, attempt, RATE_MAX_RETRIES, delay))
         except urllib.error.URLError as e:
             last_err = e
-            delay = backoff
+            delay = err_backoff * (1.0 + random.uniform(0, 0.25))
+            err_backoff = min(err_backoff * 2, 60.0)
+            delay = max(0.5, min(delay, 60.0))
             emit_event("upstream.attempt.finished", "upstream_error", "network error",
                        {"attempt": attempt, "error": str(e.reason if hasattr(e, "reason") else e)},
                        level="error",
@@ -393,8 +527,8 @@ def _open_with_ratelimit(req, what):
             log("%s -> network error: %r (retry %d/%d in %.1fs)" % (what, e.reason if hasattr(e, "reason") else e, attempt, RATE_MAX_RETRIES, delay))
         finally:
             _rate_release()
-        time.sleep(delay)
-        backoff = min(backoff * 2, 30.0)
+        if _sleep_or_stop(delay):
+            raise ProxyStopped("proxy stopped during retry backoff")
     raise last_err
 
 
@@ -1282,7 +1416,17 @@ class Handler(BaseHTTPRequestHandler):
         })
         try:
             return self._relay_impl(method)
+        except ProxyStopped:
+            set_request_status("cancelled", reason="proxy stopped")
+            emit_event("request.cancelled", "cancelled", "proxy stopped", level="warn")
         except Exception as exc:
+            if _is_stopped():
+                # resp.close() 打断 read() 时 http.client 内部状态可能已置空，
+                # 属预期取消，绝不能记成 500 或触发上层重试。
+                set_request_status("cancelled", reason="proxy stopped", error=str(exc))
+                emit_event("request.cancelled", "cancelled", "proxy stopped",
+                           {"error": str(exc)}, level="warn")
+                return
             set_request_status("upstream_error", response_code=500, error=str(exc))
             emit_event("request.error", "upstream_error", str(exc), level="error")
             raise
@@ -1290,6 +1434,7 @@ class Handler(BaseHTTPRequestHandler):
             finish_request()
 
     def _relay_impl(self, method):
+        _raise_if_stopped()
         length = int(self.headers.get("Content-Length") or 0)
         body = self.rfile.read(length) if length else b""
 
@@ -1534,6 +1679,10 @@ class Handler(BaseHTTPRequestHandler):
         buf = b""
         try:
             while True:
+                if _is_stopped():
+                    set_request_status("cancelled", reason="proxy stopped")
+                    emit_event("request.cancelled", "cancelled", "proxy stopped", level="warn")
+                    return
                 chunk = resp.read(4096)
                 if not chunk:
                     break
@@ -1578,6 +1727,12 @@ class Handler(BaseHTTPRequestHandler):
         _thread_ctx.tools_seen = 1 if saw_tool_call else 0
         _thread_ctx.text_chars = len("".join(text_buf))
 
+        # 停止后绝不进入自动续跑（plan/stall 与 empty 两条路径）
+        if _is_stopped():
+            set_request_status("cancelled", reason="proxy stopped")
+            emit_event("request.cancelled", "cancelled", "proxy stopped", level="warn")
+            return
+
         if got_output:
             # 没真正干活的回合（长计划/短承诺）：文本照常发给用户，但扣住 completed，
             # 追加执行指令重发。三类判定统一到 _is_noop_turn。
@@ -1610,6 +1765,8 @@ class Handler(BaseHTTPRequestHandler):
                                                  method="POST", headers=h)
                     try:
                         resp2 = _open_with_ratelimit(req, "plan-continue %s" % self.path)
+                    except ProxyStopped:
+                        return
                     except Exception as e:
                         log("plan-continue upstream error: %r" % (e,))
                         if completed_raw:
@@ -1654,6 +1811,8 @@ class Handler(BaseHTTPRequestHandler):
                                              method="POST", headers=h)
                 try:
                     resp2 = _open_with_ratelimit(req, "auto-continue %s" % self.path)
+                except ProxyStopped:
+                    return
                 except Exception as e:
                     log("auto-continue upstream error: %r" % (e,))
                     self._send_fail_event("auto_continue_failed", repr(e))
@@ -1836,6 +1995,10 @@ class Handler(BaseHTTPRequestHandler):
         buf = b""
         try:
             while True:
+                if _is_stopped():
+                    set_request_status("cancelled", reason="proxy stopped")
+                    emit_event("request.cancelled", "cancelled", "proxy stopped", level="warn")
+                    return
                 chunk = resp.read(4096)
                 if not chunk:
                     break

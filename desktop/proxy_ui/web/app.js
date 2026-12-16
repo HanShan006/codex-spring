@@ -127,8 +127,9 @@
       f_max_output_tokens: profile.max_output_tokens || 65536,
       f_image_mode: profile.image_mode || "prepass",
       f_upstream_proxy: profile.upstream_proxy || "",
-      f_max_concurrent: profile.max_concurrent || 2,
-      f_min_interval: profile.min_interval != null ? profile.min_interval : 1.5,
+      f_max_concurrent: profile.max_concurrent != null ? profile.max_concurrent : 1,
+      f_min_interval: profile.min_interval != null ? profile.min_interval : 6.5,
+      f_rpm_limit: profile.rpm_limit != null ? profile.rpm_limit : 9,
       f_retries: profile.retries || 6,
     };
     Object.entries(values).forEach(([id, value]) => { const el = $(id); if (el) el.value = value; });
@@ -190,8 +191,9 @@
       context_window: num("f_context_window", 512000),
       max_output_tokens: num("f_max_output_tokens", 65536),
       image_mode: $("f_image_mode").value,
-      max_concurrent: num("f_max_concurrent", 2),
-      min_interval: num("f_min_interval", 1.5),
+      max_concurrent: num("f_max_concurrent", 1),
+      min_interval: num("f_min_interval", 6.5),
+      rpm_limit: num("f_rpm_limit", 9),
       retries: num("f_retries", 6),
       upstream_proxy: $("f_upstream_proxy").value,
       features: {
@@ -223,7 +225,7 @@
       toast("应用失败：" + (result.error || "已回滚"), "error");
       return;
     }
-    toast("已同步 Codex 并重启代理", "ok");
+    toast("已同步 Codex 并重启代理；请完全退出重开 Codex 并新开会话（旧会话仍绑定创建时的模型提供方）", "ok");
     await refreshState();
     await refreshProfiles();
   }
@@ -532,6 +534,35 @@
     $("btnTestKey").addEventListener("click", testConnection);
     $("btnSaveProfile").addEventListener("click", async () => { try { await saveProfile(true); } catch (_) {} });
     $("btnApplyProfile").addEventListener("click", async () => { try { await applyProfile(); } catch (_) {} });
+    $("btnRestoreCodex").addEventListener("click", async () => {
+      const confirmed = confirm(
+        "确定还原 Codex？\n\n" +
+        "将清除 Codex 的登录态与所有 API Key 配置：\n" +
+        "· 运行 codex logout，清除系统钥匙串里的 ChatGPT 登录凭证\n" +
+        "· 删除 auth.json（回到未登录状态）\n" +
+        "· config.toml 中移除 forced_login_method / preferred_auth_method\n" +
+        "  以及所有 provider 的 experimental_bearer_token\n" +
+        "· 移除指向本地中转的 provider 配置与 model / model_provider /\n" +
+        "  model_catalog_json 覆盖，恢复官方 ChatGPT 默认模型\n" +
+        "· 若仍有自定义 provider，写入 requires_openai_auth = true\n\n" +
+        "原文件会先备份到配置目录。还原后请完全退出并重新打开 Codex 才会生效。"
+      );
+      if (!confirmed) return;
+      try {
+        const data = await bridge("restore_codex", {});
+        const logout = (data && data.logout) || {};
+        if (logout.ok) {
+          toast("已还原 Codex：已登出并清除 API Key 与中转配置，重新打开 Codex 后需重新登录（官方默认模型）", "ok");
+        } else if (logout.skipped) {
+          toast("已清除配置与中转路由并删除 auth.json；未运行 codex logout（" + (logout.reason || "codex CLI 不可用") + "），钥匙串凭证可能未清，请重启 Codex", "ok");
+        } else {
+          toast("API Key 与中转配置已清除，但 codex logout 失败：" + (logout.message || logout.reason || "未知错误"), "error");
+        }
+        await refreshState();
+      } catch (err) {
+        toast("还原失败：" + (err && err.message ? err.message : err), "error");
+      }
+    });
 
     document.querySelectorAll(".chip").forEach((chip) => {
       chip.addEventListener("click", () => {

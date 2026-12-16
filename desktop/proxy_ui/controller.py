@@ -149,6 +149,22 @@ class ProxyController:
                 "message": "proxy stopping",
                 "data": {"port": self.port},
             })
+            # 顺序很关键：先置停止信号，让在途请求的所有续跑/重试/限速等待
+            # 立即放弃；再关闭它们正在读的上游响应，打断 resp.read() 阻塞。
+            # 最后才 shutdown 监听端口。只关端口不掐在途线程 = 停了还在发请求。
+            runtime = getattr(server, "runtime", None)
+            stop_event = getattr(runtime, "stop_event", None)
+            if stop_event is not None:
+                stop_event.set()
+            aborted = proxy_core.close_all_upstream_responses()
+            if aborted:
+                self.event_bus.emit({
+                    "type": "lifecycle.upstream_aborted",
+                    "level": "info",
+                    "status": "stopping",
+                    "message": "aborted %d in-flight upstream responses" % aborted,
+                    "data": {"port": self.port, "count": aborted},
+                })
             try:
                 server.shutdown()
             except Exception:
@@ -172,6 +188,13 @@ class ProxyController:
 
             if thread is not None:
                 thread.join(timeout=5.0)
+            # 等在途 handler 真正退出。restart() 会在 stop() 返回后重建
+            # _rate_slots，若旧线程仍在跑，稍后 release 会落到新 semaphore
+            # 并抛 "released too many times"（跨代 502）。
+            deadline = time.monotonic() + 2.0
+            active = getattr(server, "active_handlers", None)
+            while active and time.monotonic() < deadline:
+                time.sleep(0.05)
             try:
                 server.server_close()
             except Exception:

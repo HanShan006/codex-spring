@@ -10,11 +10,11 @@
   <img src="https://github.com/HanShan006/codex-spring/actions/workflows/tests.yml/badge.svg" alt="CI">
   <img src="https://img.shields.io/badge/Python-3.8%2B-blue?logo=python&logoColor=white" alt="Python">
   <img src="https://img.shields.io/badge/dependencies-zero-brightgreen" alt="Dependencies"><br>
-  <img src="https://img.shields.io/badge/version-0.5.0-orange" alt="Version">
+  <img src="https://img.shields.io/badge/version-0.5.1-orange" alt="Version">
   <img src="https://img.shields.io/badge/license-MIT-blue" alt="License">
 </p>
 
-[快速开始](#-快速开始60-秒) · [桌面控制台](#-桌面控制台不想敲命令就用这个) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
+[桌面控制台](#-桌面控制台不想敲命令就用这个) · [快速开始](#-快速开始60-秒) · [它解决什么](#-它解决什么) · [工作原理](#-工作原理) · [FAQ](#-faq) · [兼容性](docs/COMPATIBILITY.md) · [故障排查](docs/TROUBLESHOOTING.md) · [发布清单](docs/PUBLISHING.md)
 
 </div>
 
@@ -26,26 +26,46 @@ ChatGPT 桌面端的 Codex 只允许改 `base_url`，SDK 是内置的、改不�
 
 codex-spring 把这些差异挡在本地一层，让上游看到的是它认识的请求，让 Codex 收到的仍是它期望的 Responses SSE。
 
-> **一句话定位**：它不是通用网关。如果你要 N 家供应商路由、虚拟 key、计费和管理面板，请用 [LiteLLM](https://github.com/BerriAI/litellm)。本项目只解决「一个 Codex 桌面端 + 一个上游」这件事，所以核心 CLI 能做成单文件、零依赖、双击自启。
+> **一句话定位**：它不是通用网关，只解决「一个 Codex 桌面端 + 一个上游」这件事，所以核心 CLI 能做成单文件、零依赖、双击自启。
 >
 > 需要可视化管理时，可以使用 [`desktop/` 桌面控制台](desktop/README.md)：**默认浏览器模式**启动本地回环页面（Python 3.9+ 标准库即可，无需 pywebview / pyobjc），也保留 pywebview 独立窗口可选入口。支持启动/停止、Profile 管理、Key 掩码、Codex 配置同步和实时请求监控。CLI 与桌面控制台并存，前者仍保持零依赖。浏览器模式带随机 token + HttpOnly cookie 鉴权，仅监听 127.0.0.1 并校验 Host/Origin，防止明文 Key 暴露到局域网。
 
-## ✨ 它解决什么
+## 🖥️ 桌面控制台（不想敲命令就用这个）
 
-| 现象                           | 原因                                                              | 代理的处理                                                                                                                            |
-| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| `tools[].type=namespace` 400 | Codex 把 multi-agent / MCP 工具打包成 namespace 类型，多数端点只认 function    | 展平成 `ns__sub` 独立 function；响应侧还原回 namespace                                                                                       |
-| `ResponseInput` 反序列化 400     | `function_call_output.output` 发成对象数组，上游只认字符串                    | 数组拼接成纯字符串                                                                                                                        |
-| `tool_choice` 400            | 工具定义内嵌在 `input.additional_tools`、顶层 tools 为空但 tool_choice 还在    | 提取合并到顶层；合并后仍无工具则删掉 tool_choice                                                                                                   |
-| 模型名 404                      | Codex 内置模型名上游不认                                                 | 未命中 `--model` 的名字统一映射                                                                                                            |
-| `107 validation errors`      | 上游 `/v1/responses` 不收图片（图片只在 Chat Completions 支持）               | **图片前置理解**：有图时先用 `/v1/chat/completions` 做一次性理解（只发图片 + 提示词，不带工具），把描述以文本注入原请求，随后整条请求走原生 `/v1/responses` 直连 |
-| reasoning 回传 400             | `/v1/responses` 不认 reasoning item；Chat 端点接受 `reasoning_content` | 一律剥离 reasoning item；图片理解只在独立的最小请求里发生，不污染主会话的推理链                                                                            |
-| **带图长任务"只承诺不执行"**      | 旧方案把整条会话切 Chat + SSE 转写，历史 reasoning 膨胀、工具还原出错，模型反复输出"我先定位…"就收工 | 图片理解前置后工具走原生 Responses；外加**短承诺句/计划回合自动续跑**，识别"只说不做"的回合并追加执行指令重发                                                   |
-| `429 Too Many Requests` 重试风暴 | 每轮百 K token 的大请求触发配额限流；单请求退避时并发请求继续撞                            | 全局限速（最小间隔 + 并发上限）+ 429/5xx 指数退避抖动 + Retry-After 双格式解析 + **429 全局冷却**，代理层消化，不耗 Codex 重试预算                                         |
-| 上游流中途断掉                      | 直通流被提前掐断、没有 `response.completed`                                | 合成 `response.failed` SSE 收尾，Codex 明确感知失败并走自身重试                                                                                   |
-| **空消息 / 只写计划就收工**            | 模型输出 `""` 或 `\n\n`；或输出一整段交接摘要后 `stop`，零工具调用                     | **自动续跑**：拦下空回合/计划回合，追加「立即执行」指令向上游重发，最多 2 次；Codex 不消耗回合，用户不用手打「继续」                                                                |
+一个本地网页就能完成代理启停、切换厂商/模型/Key、同步 Codex 配置和实时查看每次请求。**默认浏览器模式只需 Python 3.9+ 标准库，不用 `pip install`**，Windows / macOS / Linux 通用。
 
-> 最后一项是本项目最有辨识度的能力：计划回合检测只在强特征下触发（显式 `CONTEXT CHECKPOINT`，或长文本 + 多个「执行计划/下一步」标记且有零工具调用），不会误伤正常的长篇问答。
+```bash
+cd desktop
+./proxy_ui/run-browser.sh          # Windows: proxy_ui\run-browser.bat
+```
+
+终端会打印一个带随机 token 的本地地址并自动打开浏览器：
+
+```text
+控制台   : http://127.0.0.1:15722/?t=xxxxxxxx
+```
+
+首次打开会写入 HttpOnly cookie 并跳到干净地址，token 不留在地址栏。服务只监听 `127.0.0.1`、校验 Host/Origin，带 token 的地址不要外发。
+
+![Codex Spring 桌面控制台界面](assets/console.jpg)
+
+界面分左右两栏：
+
+- **左侧 · 配置**：选/建配置档，填 Provider URL、模型名和 Key（默认掩码，点"显示"才明文），可调并发、限速、重试和协议开关。
+  - 点「测试」验证上游 Key 和 URL 是否可用。
+  - 点「启动」启动内嵌代理（端口 `15721`），「停止」/「重启」同理。
+  - 点「保存并应用到 Codex」把配置事务化写入 `~/.codex/config.toml` 和 `models.json`，失败自动备份回滚；之后**新开 Codex 会话**最稳。
+  - 点「还原 Codex」清除登录态、API Key 与代理路由，让 Codex 回到干净的官方未登录状态：先调用 `codex logout` 清除系统钥匙串里的 ChatGPT 登录凭证，并删除 `auth.json`（不会写成 `{}`——空对象会被 Codex 当作默认 ChatGPT 登录态）；`config.toml` 移除 `forced_login_method` / `preferred_auth_method` 以及所有 provider 的 `experimental_bearer_token` / `env_key`；若存在指向本机中转（`127.0.0.1` / `localhost`）的 `[model_providers.*]` 段，同时移除这些段以及顶层的 `model`、`model_provider`、`model_catalog_json` 覆盖，恢复官方 ChatGPT 默认模型（否则重新登录后仍显示 agnes 模型、请求仍发往未启动的本地中转）；若仍有自定义 provider，再写入 `requires_openai_auth = true`（否则 Codex 会以无需认证模式直接进入应用，跳过登录界面）。原文件先备份，还原后需完全退出并重启 Codex，重新打开会进入登录流程，登录后使用官方模型。
+- **右侧 · 监控**：每次 Codex 请求实时一行（时间 / 状态 / 耗时 / Path / 模型 / Provider / 简述），点击展开事件时间线、请求/响应摘要和原始 JSON；支持按错误、429、慢请求、工具调用过滤和搜索。
+
+Key 只明文存在运行目录的 `profiles.json`（权限 `600`，已 `.gitignore`），Codex 配置里只写 `PROXY_MANAGED`，不写真实 Key。
+
+### 🔁 在官方 ChatGPT 与 Agnes 之间干净切换
+
+- **切到 Agnes**：① 左侧点「启动」确认内嵌代理在 `127.0.0.1:15721` 运行 → ② 点「保存并应用到 Codex」（写入顶层 `model` / `model_provider` / `model_catalog_json` 与 `[model_providers.<name>]` 段，并同步 `models.json` 模型目录）→ ③ 完全退出 Codex（`Cmd+Q`）再重新打开，**新开一个会话**（`Cmd+N`）——模型选择器里即是 `Agnes 3.0 Flash` 等 Agnes 模型，请求经本地中转发出。注意：**旧会话会绑定创建时的模型提供方**（rollout 的 `session_meta.model_provider`），切到 Agnes 后在旧会话里继续发消息仍会走原来的 provider，所以切换后请新开会话（旧会话可归档/删除）。
+- **切回官方 ChatGPT**：① 点「还原 Codex」→ ② 完全退出并重开 Codex，**新开会话**（如需登录先登录，且需要真实 OpenAI API Key 或 ChatGPT 账号，DEMO Key 会 401）→ 模型选择器恢复为官方 ChatGPT 模型，不再依赖本地中转。
+
+> 想要独立桌面窗口而非浏览器标签页？先 `python3 -m pip install -r desktop/proxy_ui/requirements.txt`（macOS 原生窗口再加 `pyobjc`），再运行 `desktop/proxy_ui/run.sh`（Windows 用 `.bat`）。两种入口共用同一套前端，功能完全一致。更多实现细节见 [`desktop/proxy_ui/README.md`](desktop/proxy_ui/README.md)。
 
 ## 🚀 快速开始（60 秒）
 
@@ -101,36 +121,22 @@ python3 -m unittest discover -s tests -v   # 25 个离线单测，零第三方�
 curl http://127.0.0.1:15721/v1/models -H "Authorization: Bearer $KEY"
 ```
 
-## 🖥️ 桌面控制台（不想敲命令就用这个）
+## ✨ 它解决什么
 
-一个本地网页就能完成代理启停、切换厂商/模型/Key、同步 Codex 配置和实时查看每次请求。**默认浏览器模式只需 Python 3.9+ 标准库，不用 `pip install`**，Windows / macOS / Linux 通用。
+| 现象                           | 原因                                                              | 代理的处理                                                                                                                            |
+| ---------------------------- | --------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------- |
+| `tools[].type=namespace` 400 | Codex 把 multi-agent / MCP 工具打包成 namespace 类型，多数端点只认 function    | 展平成 `ns__sub` 独立 function；响应侧还原回 namespace                                                                                       |
+| `ResponseInput` 反序列化 400     | `function_call_output.output` 发成对象数组，上游只认字符串                    | 数组拼接成纯字符串                                                                                                                        |
+| `tool_choice` 400            | 工具定义内嵌在 `input.additional_tools`、顶层 tools 为空但 tool_choice 还在    | 提取合并到顶层；合并后仍无工具则删掉 tool_choice                                                                                                   |
+| 模型名 404                      | Codex 内置模型名上游不认                                                 | 未命中 `--model` 的名字统一映射                                                                                                            |
+| `107 validation errors`      | 上游 `/v1/responses` 不收图片（图片只在 Chat Completions 支持）               | **图片前置理解**：有图时先用 `/v1/chat/completions` 做一次性理解（只发图片 + 提示词，不带工具），把描述以文本注入原请求，随后整条请求走原生 `/v1/responses` 直连 |
+| reasoning 回传 400             | `/v1/responses` 不认 reasoning item；Chat 端点接受 `reasoning_content` | 一律剥离 reasoning item；图片理解只在独立的最小请求里发生，不污染主会话的推理链                                                                            |
+| **带图长任务"只承诺不执行"**      | 旧方案把整条会话切 Chat + SSE 转写，历史 reasoning 膨胀、工具还原出错，模型反复输出"我先定位…"就收工 | 图片理解前置后工具走原生 Responses；外加**短承诺句/计划回合自动续跑**，识别"只说不做"的回合并追加执行指令重发                                                   |
+| `429 Too Many Requests` 重试风暴 | 每轮百 K token 的大请求触发配额限流；单请求退避时并发请求继续撞                            | 全局限速（最小间隔 + 60s 滑动窗口 RPM 上限 + 并发上限）+ 429 长退避（10s 起，上限 60s）+ Retry-After 双格式解析 + **429 全局冷却**；每次重试重建干净 Request（避免 ProxyHandler 改写对象导致退化成 GET 404），代理层消化不耗 Codex 重试预算 |
+| 上游流中途断掉                      | 直通流被提前掐断、没有 `response.completed`                                | 合成 `response.failed` SSE 收尾，Codex 明确感知失败并走自身重试                                                                                   |
+| **空消息 / 只写计划就收工**            | 模型输出 `""` 或 `\n\n`；或输出一整段交接摘要后 `stop`，零工具调用                     | **自动续跑**：拦下空回合/计划回合，追加「立即执行」指令向上游重发，最多 2 次；Codex 不消耗回合，用户不用手打「继续」                                                                |
 
-```bash
-cd desktop
-./proxy_ui/run-browser.sh          # Windows: proxy_ui\run-browser.bat
-```
-
-终端会打印一个带随机 token 的本地地址并自动打开浏览器：
-
-```text
-控制台   : http://127.0.0.1:15722/?t=xxxxxxxx
-```
-
-首次打开会写入 HttpOnly cookie 并跳到干净地址，token 不留在地址栏。服务只监听 `127.0.0.1`、校验 Host/Origin，带 token 的地址不要外发。
-
-![Codex Spring 桌面控制台界面](assets/console.jpg)
-
-界面分左右两栏：
-
-- **左侧 · 配置**：选/建配置档，填 Provider URL、模型名和 Key（默认掩码，点"显示"才明文），可调并发、限速、重试和协议开关。
-  - 点「测试」验证上游 Key 和 URL 是否可用。
-  - 点「启动」启动内嵌代理（端口 `15721`），「停止」/「重启」同理。
-  - 点「保存并应用到 Codex」把配置事务化写入 `~/.codex/config.toml` 和 `models.json`，失败自动备份回滚；之后**新开 Codex 会话**最稳。
-- **右侧 · 监控**：每次 Codex 请求实时一行（时间 / 状态 / 耗时 / Path / 模型 / Provider / 简述），点击展开事件时间线、请求/响应摘要和原始 JSON；支持按错误、429、慢请求、工具调用过滤和搜索。
-
-Key 只明文存在运行目录的 `profiles.json`（权限 `600`，已 `.gitignore`），Codex 配置里只写 `PROXY_MANAGED`，不写真实 Key。
-
-> 想要独立桌面窗口而非浏览器标签页？先 `python3 -m pip install -r desktop/proxy_ui/requirements.txt`（macOS 原生窗口再加 `pyobjc`），再运行 `desktop/proxy_ui/run.sh`（Windows 用 `.bat`）。两种入口共用同一套前端，功能完全一致。更多实现细节见 [`desktop/proxy_ui/README.md`](desktop/proxy_ui/README.md)。
+> 最后一项是本项目最有辨识度的能力：计划回合检测只在强特征下触发（显式 `CONTEXT CHECKPOINT`，或长文本 + 多个「执行计划/下一步」标记且有零工具调用），不会误伤正常的长篇问答。
 
 ## 🔧 工作原理
 
@@ -160,8 +166,9 @@ flowchart LR
 | `CODEX_SPRING_UPSTREAM`       | Agnes 演示地址        | 上游 base URL，`--upstream` 优先 |
 | `CODEX_SPRING_MODEL`          | `agnes-3.0-flash` | 上游实际模型名，`--model` 优先        |
 | `CODEX_SPRING_PORT`           | `15721`           | 本地监听端口                      |
-| `CODEX_SPRING_MIN_INTERVAL`   | `1.5`             | 上游请求最小间隔（秒）                 |
-| `CODEX_SPRING_MAX_CONCURRENT` | `2`               | 上游最大并发                      |
+| `CODEX_SPRING_MIN_INTERVAL`   | `6.5`             | 上游请求最小间隔（秒）                 |
+| `CODEX_SPRING_MAX_CONCURRENT` | `1`               | 上游最大并发                      |
+| `CODEX_SPRING_RPM_LIMIT`      | `9`               | 60 秒滑动窗口内最多上游请求数（`<=0` 关闭） |
 | `CODEX_SPRING_RETRIES`        | `6`               | 429/5xx 最大重试次数              |
 | `CODEX_SPRING_DEBUG_LOG`      | 空（关闭）             | 设置路径后记录桥接事件 dump            |
 | `CODEX_SPRING_IMAGE_MODE`     | `prepass`         | `prepass`=图片前置理解+直连；`bridge`=旧整会话协议桥 |
@@ -170,10 +177,9 @@ flowchart LR
 
 旧版 `AGNES_*` 变量名仍兼容（新名优先）。命令行参数始终优先于环境变量。
 
-## ❓ FAQ
+> 默认限速按 Agnes 免费档文本模型 **10 RPM**（Enterprise 20 RPM）留 1 次余量：每分钟最多 9 次上游请求、最小间隔 6.5 秒、单并发。图片理解（每张图额外 1 次 vision prepass）与 429 重试都计入该窗口；可在控制台把 RPM 上限调到 `0` 关闭滑动窗口，或按账号实际额度调整。
 
-**Q：和 LiteLLM 的本质区别？**  
-A：LiteLLM 是 N×M 通用网关（Rust core + Python SDK + DB + Dashboard），本项目是 1×1 桌面端专用桥（一个 1500 行的 Python 文件）。对图片的处理也不同：LiteLLM 按 provider 静态配置协议，本项目只在**请求进入时**把图片抽出来做一次性理解，其余全程原生 Responses 直连。
+## ❓ FAQ
 
 **Q：上游原生完整支持 Responses API（含图片、reasoning），还需要吗？**  
 A：不需要。那种情况直接把 `base_url` 指向上游即可。

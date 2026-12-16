@@ -93,8 +93,9 @@ def default_profile(config_path: Optional[str] = None) -> Dict[str, Any]:
         "max_output_tokens": 65536,
         "reasoning_levels": ["low", "medium", "high", "xhigh"],
         "image_mode": "prepass",
-        "max_concurrent": 2,
-        "min_interval": 1.5,
+        "max_concurrent": 1,
+        "min_interval": 6.5,
+        "rpm_limit": 9,
         "retries": 6,
         "upstream_proxy": os.environ.get("AGNES_PROXY", "http://127.0.0.1:1087"),
         "features": {

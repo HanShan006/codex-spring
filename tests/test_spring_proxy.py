@@ -7,9 +7,11 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[1]
 spec = importlib.util.spec_from_file_location("spring_proxy", ROOT / "spring_proxy.py")
@@ -342,7 +344,7 @@ class ProtocolTests(unittest.TestCase):
         self.assertTrue(out["stream"])
 
     def test_version_matches_changelog(self):
-        self.assertEqual(spring.__version__, "0.5.0")
+        self.assertEqual(spring.__version__, "0.5.1")
 
 
 class StreamTests(unittest.TestCase):
@@ -442,6 +444,74 @@ class StreamTests(unittest.TestCase):
         text = handler.wfile.getvalue().decode("utf-8")
         self.assertEqual(text.count('"type": "response.completed"'), 1)
         self.assertEqual(called, [])
+
+
+class RateLimitTests(unittest.TestCase):
+    """Agnes 免费档 10 RPM：重试不复用脏 Request、429 长退避、滑动窗口限流。"""
+
+    def test_retry_rebuilds_clean_request_and_long_429_backoff(self):
+        calls = []
+        sleeps = []
+
+        class FakeResp:
+            status = 200
+
+        def fake_open(req, timeout=300):
+            calls.append((req.get_method(), req.type, req.selector, req.data, id(req)))
+            if len(calls) == 1:
+                # 模拟 urllib ProxyHandler 原地改写 Request（type/selector/host）
+                req.set_proxy("127.0.0.1:1087", "http")
+                raise spring.urllib.error.HTTPError(
+                    req.full_url, 429, "rate limited", {"Retry-After": None},
+                    io.BytesIO(b'{"error":"rl"}'))
+            if len(calls) == 2:
+                raise spring.urllib.error.HTTPError(
+                    req.full_url, 429, "rate limited", {"Retry-After": None},
+                    io.BytesIO(b'{"error":"rl"}'))
+            return FakeResp()
+
+        req = spring.urllib.request.Request(
+            "https://apihub.agnes-ai.com/v1/responses", data=b'{"x":1}', method="POST",
+            headers={"Content-Type": "application/json", "Content-Length": "7"})
+        fake_time = SimpleNamespace(monotonic=time.monotonic, time=time.time,
+                                    sleep=lambda d: sleeps.append(d))
+        with mock.patch.object(spring, "_opener", mock.Mock(open=fake_open)), \
+             mock.patch.object(spring, "_rate_acquire"), \
+             mock.patch.object(spring, "_rate_release"), \
+             mock.patch.object(spring, "time", fake_time):
+            resp = spring._open_with_ratelimit(req, "upstream /v1/responses")
+        self.assertEqual(resp.status, 200)
+        self.assertEqual(len(calls), 3)
+        for method, rtype, selector, data, _rid in calls:
+            self.assertEqual(method, "POST")
+            self.assertEqual(rtype, "https", "重试必须保持 HTTPS（未退化成明文绝对 URL）")
+            self.assertEqual(selector, "/v1/responses")
+            self.assertEqual(data, b'{"x":1}')
+        self.assertEqual(len({c[4] for c in calls}), 3, "每次重试必须重建 Request")
+        self.assertGreaterEqual(sleeps[0], 10.0, "429 首次退避至少 10s")
+        self.assertGreaterEqual(sleeps[1], 20.0, "429 二次退避至少 20s")
+        self.assertLessEqual(sleeps[-1], 60.0)
+
+    def test_rpm_sliding_window_blocks_requests_beyond_limit(self):
+        old = (spring.RATE_RPM_LIMIT, spring.RATE_RPM_WINDOW, spring.RATE_MIN_INTERVAL)
+        spring.RATE_RPM_LIMIT = 2
+        spring.RATE_RPM_WINDOW = 0.4
+        spring.RATE_MIN_INTERVAL = 0.0
+        spring._rpm_times.clear()
+        spring._rate_last[0] = 0.0
+        try:
+            spring._rate_acquire()
+            spring._rate_release()
+            spring._rate_acquire()
+            spring._rate_release()
+            t0 = time.monotonic()
+            spring._rate_acquire()
+            spring._rate_release()
+            self.assertGreaterEqual(time.monotonic() - t0, 0.3, "第 3 个请求必须等待滑动窗口空位")
+            self.assertLessEqual(len(spring._rpm_times), 2)
+        finally:
+            spring.RATE_RPM_LIMIT, spring.RATE_RPM_WINDOW, spring.RATE_MIN_INTERVAL = old
+            spring._rpm_times.clear()
 
 
 if __name__ == "__main__":

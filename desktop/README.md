@@ -34,7 +34,7 @@ cd desktop
 ## 能力
 
 - 启动 / 停止 / 重启内嵌代理
-- 切换厂商、Provider URL、模型名、Key、并发、限速、协议开关
+- 切换厂商、Provider URL、模型名、Key、并发、最小间隔、RPM 上限、重试、协议开关
 - Key 默认掩码，可显式查看和复制；明文 Key 不写入 Codex 配置，只写 `PROXY_MANAGED`
 - 每次 Codex 请求实时一行，点击展开完整事件时间线、请求/响应摘要与原始 JSON
 - 错误、429、慢请求、工具调用过滤

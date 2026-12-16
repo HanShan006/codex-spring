@@ -140,7 +140,7 @@
           </label>
         </div>
 
-        <div class="field-row three">
+        <div class="field-row four">
           <label class="field">
             <span>最大并发</span>
             <input id="f_max_concurrent" type="number" min="1" max="16" />
@@ -148,6 +148,10 @@
           <label class="field">
             <span>最小间隔（秒）</span>
             <input id="f_min_interval" type="number" min="0" step="0.1" />
+          </label>
+          <label class="field">
+            <span>RPM 上限（次/分）</span>
+            <input id="f_rpm_limit" type="number" min="0" max="60" />
           </label>
           <label class="field">
             <span>重试次数</span>
@@ -167,6 +171,7 @@
         <div class="form-actions">
           <button class="btn primary" type="button" id="btnSaveProfile">保存配置</button>
           <button class="btn accent" type="button" id="btnApplyProfile">保存并应用到 Codex</button>
+          <button class="btn danger" type="button" id="btnRestoreCodex" title="清除登录态与所有 API Key 配置，让 Codex 回到未登录状态">还原 Codex</button>
         </div>
       </form>
     </section>
