@@ -16,6 +16,31 @@ from .redact import mask_key
 DEFAULT_PROFILE_ID = "agnes_flash"
 DEFAULT_UPSTREAM = "https://apihub.agnes-ai.com"
 
+# 新建配置档时选定模型厂商（预设）；创建后不可更换：
+# - 任何已有配置档都保留原 vendor_preset；
+# - 内置预设（Agnes / DeepSeek）还锁定 provider 与模型身份字段，以及预设专属的协议/图片模式。
+KNOWN_VENDOR_PRESETS = ("agnes", "deepseek_flash", "deepseek_v4_pro", "openai", "custom")
+BUILTIN_VENDOR_PRESETS = ("agnes", "deepseek_flash", "deepseek_v4_pro")
+LOCKED_IDENTITY_FIELDS = ("provider_name", "provider_url", "model_codex", "model_upstream")
+PRESET_LOCKED_RUNTIME_FIELDS = {
+    "deepseek_flash": ("wire_api", "image_mode"),
+    "deepseek_v4_pro": ("wire_api", "image_mode"),
+}
+
+
+def infer_vendor_preset(profile: Dict[str, Any]) -> str:
+    """Resolve the model-vendor preset for old profiles that predate the field."""
+    preset = str(profile.get("vendor_preset") or "").strip().lower()
+    if preset in KNOWN_VENDOR_PRESETS:
+        return preset
+    url = str(profile.get("provider_url") or "").lower()
+    model = str(profile.get("model_codex") or profile.get("model_upstream") or "").lower()
+    if preset.startswith("deepseek") or "deepseek.com" in url:
+        return "deepseek_v4_pro" if "pro" in model else "deepseek_flash"
+    if preset == "agnes" or "agnes-ai.com" in url:
+        return "agnes"
+    return "custom"
+
 
 def default_profiles_path() -> str:
     return os.path.join(os.path.expanduser("~"), ".codex", "agnes-proxy", "proxy-ui", "profiles.json")
@@ -139,6 +164,7 @@ class ConfigStore:
             profile.setdefault("id", DEFAULT_PROFILE_ID)
             profile.setdefault("features", {})
             profile.setdefault("api_key", "")
+            profile["vendor_preset"] = infer_vendor_preset(profile)
         if not any(p.get("id") == data.get("active_profile_id") for p in profiles):
             data["active_profile_id"] = profiles[0]["id"]
         return data
@@ -174,6 +200,15 @@ class ConfigStore:
         base = re.sub(r"[^a-z0-9]+", "_", (name or "profile").lower()).strip("_") or "profile"
         return "%s_%s" % (base, _now_slug())
 
+    @staticmethod
+    def _locked_fields(profile: Dict[str, Any]) -> set:
+        preset = infer_vendor_preset(profile)
+        locked = {"vendor_preset"}
+        if preset in BUILTIN_VENDOR_PRESETS:
+            locked.update(LOCKED_IDENTITY_FIELDS)
+        locked.update(PRESET_LOCKED_RUNTIME_FIELDS.get(preset, ()))
+        return locked
+
     def save_profile(self, incoming: Dict[str, Any]) -> Dict[str, Any]:
         incoming = dict(incoming or {})
         profile_id = incoming.get("id") or self._make_id(incoming.get("name", "profile"))
@@ -186,12 +221,15 @@ class ConfigStore:
         if existing is None:
             profile = dict(incoming)
             profile["id"] = profile_id
+            profile["vendor_preset"] = infer_vendor_preset(profile)
         else:
             profile = copy.deepcopy(existing)
+            locked = self._locked_fields(existing)
             for key, value in incoming.items():
-                if key == "api_key":
+                if key == "api_key" or key in locked:
                     continue
                 profile[key] = value
+            profile["vendor_preset"] = existing.get("vendor_preset") or infer_vendor_preset(existing)
 
         incoming_key = incoming.get("api_key") or ""
         if incoming_key:

@@ -53,8 +53,14 @@ def find_pid_on_port(port: int) -> int:
     return 0
 
 
-def models_url(provider_url: str) -> str:
+def models_url(provider_url: str, vendor_preset: str = "") -> str:
     base = (provider_url or "").rstrip("/")
+    preset = (vendor_preset or "").lower()
+    if preset.startswith("deepseek") or "deepseek.com" in base.lower():
+        # DeepSeek: https://api.deepseek.com/models（OpenAI 兼容 /v1 别名也去掉）
+        if base.endswith("/v1"):
+            base = base[:-3]
+        return base + "/models"
     if base.endswith("/v1"):
         return base + "/models"
     return base + "/v1/models"
@@ -63,7 +69,7 @@ def models_url(provider_url: str) -> str:
 def test_profile(profile: Dict[str, Any], timeout: float = 8.0) -> Dict[str, Any]:
     """Test upstream credentials. Never returns the key or auth headers."""
     started = time.monotonic()
-    url = models_url(profile.get("provider_url") or "")
+    url = models_url(profile.get("provider_url") or "", profile.get("vendor_preset") or "")
     if not profile.get("provider_url"):
         return {"ok": False, "status_code": 0, "duration_ms": 0, "error": "provider_url is empty"}
     proxy = profile.get("upstream_proxy") or ""

@@ -26,6 +26,129 @@
     rate_limited: "限流", stream_incomplete: "流未完成", cancelled: "已取消", error: "错误",
   };
 
+  // 新建配置档时先选模型厂商；创建后厂商与模型锁定，不再提供下拉切换。
+  const PRESET_ORDER = ["agnes", "deepseek_flash", "deepseek_v4_pro", "openai", "custom"];
+  const PROFILE_PRESETS = {
+    agnes: {
+      label: "Agnes 3.0 Flash", brand: "agnes", badge: "AG",
+      summary: "Agnes 官方 Responses 直连；图片先做视觉转写再注入请求，支持缓存复用。",
+      meta: "agnes-3.0-flash · https://apihub.agnes-ai.com",
+      tags: ["免费档 10 RPM", "图片前置理解", "429 退避"],
+      name: "Agnes Flash", provider_name: "agnes", provider_url: "https://apihub.agnes-ai.com",
+      wire_api: "responses", model_codex: "agnes-3.0-flash", model_upstream: "agnes-3.0-flash",
+      display_name: "Agnes 3.0 Flash", context_window: 512000, max_output_tokens: 65536,
+      image_mode: "prepass", upstream_proxy: "http://127.0.0.1:1087",
+      max_concurrent: 1, min_interval: 6.5, rpm_limit: 9, retries: 6,
+      features: { namespace_flatten: true, reasoning_passthrough: true, tool_choice_fix: true, vision_prepass: true, auto_continue: true },
+    },
+    deepseek_flash: {
+      label: "DeepSeek Flash", brand: "deepseek", badge: "DS",
+      summary: "原生图片（含工具截图）直接发往 Responses 接口，不转写、不触发 Chat 桥。",
+      meta: "deepseek-flash · https://api.deepseek.com",
+      tags: ["原生图片", "1M 上下文", "不限速并发"],
+      name: "DeepSeek Flash", provider_name: "deepseek", provider_url: "https://api.deepseek.com",
+      wire_api: "responses", model_codex: "deepseek-flash", model_upstream: "deepseek-flash",
+      display_name: "DeepSeek Flash", context_window: 1048576, max_output_tokens: 65536,
+      image_mode: "native", upstream_proxy: "",
+      max_concurrent: 4, min_interval: 0, rpm_limit: 0, retries: 4,
+      features: { namespace_flatten: true, reasoning_passthrough: true, tool_choice_fix: true, vision_prepass: false, auto_continue: true },
+    },
+    deepseek_v4_pro: {
+      label: "DeepSeek V4 Pro", brand: "deepseek", badge: "DS",
+      summary: "纯文本模型：上下文中的图片替换为占位文本；支持服务端 web_search。",
+      meta: "deepseek-v4-pro · https://api.deepseek.com",
+      tags: ["纯文本", "服务端联网搜索", "1M 上下文"],
+      name: "DeepSeek V4 Pro", provider_name: "deepseek", provider_url: "https://api.deepseek.com",
+      wire_api: "responses", model_codex: "deepseek-v4-pro", model_upstream: "deepseek-v4-pro",
+      display_name: "DeepSeek V4 Pro", context_window: 1048576, max_output_tokens: 65536,
+      image_mode: "strip", upstream_proxy: "",
+      max_concurrent: 4, min_interval: 0, rpm_limit: 0, retries: 4,
+      features: { namespace_flatten: true, reasoning_passthrough: true, tool_choice_fix: true, vision_prepass: false, auto_continue: true },
+    },
+    openai: {
+      label: "OpenAI 兼容", brand: "openai", badge: "AI",
+      summary: "自行填写 Provider URL、模型名与 Key；可选 Responses 或 Chat 桥接。",
+      meta: "自定义 URL · 自选模型",
+      tags: ["自填 URL", "自填模型", "协议可选"],
+      name: "OpenAI 兼容", provider_name: "openai", provider_url: "",
+      wire_api: "responses", model_codex: "", model_upstream: "", display_name: "",
+      context_window: 512000, max_output_tokens: 65536, image_mode: "native", upstream_proxy: "",
+      max_concurrent: 4, min_interval: 0, rpm_limit: 0, retries: 4,
+      features: { namespace_flatten: true, reasoning_passthrough: true, tool_choice_fix: true, vision_prepass: false, auto_continue: true },
+    },
+    custom: {
+      label: "Custom 自定义", brand: "custom", badge: "CU",
+      summary: "通用兼容配置：自行填写 URL 与模型，沿用默认清洗与限流参数。",
+      meta: "自定义 URL · 自选模型",
+      tags: ["自填 URL", "自填模型", "通用清洗"],
+      name: "自定义配置", provider_name: "custom", provider_url: "",
+      wire_api: "responses", model_codex: "", model_upstream: "", display_name: "",
+      context_window: 512000, max_output_tokens: 65536, image_mode: "prepass", upstream_proxy: "",
+      max_concurrent: 1, min_interval: 6.5, rpm_limit: 9, retries: 6,
+      features: { namespace_flatten: true, reasoning_passthrough: true, tool_choice_fix: true, vision_prepass: true, auto_continue: true },
+    },
+  };
+  // 创建后锁定的字段：厂商一律锁定；内置预设额外锁定 provider 与模型身份，DeepSeek 还锁定协议和图片模式。
+  const PRESET_LOCKED_FIELDS = {
+    agnes: ["vendor_preset", "provider_name", "provider_url", "model_codex", "model_upstream"],
+    deepseek_flash: ["vendor_preset", "provider_name", "provider_url", "model_codex", "model_upstream", "wire_api", "image_mode"],
+    deepseek_v4_pro: ["vendor_preset", "provider_name", "provider_url", "model_codex", "model_upstream", "wire_api", "image_mode"],
+    openai: ["vendor_preset"],
+    custom: ["vendor_preset"],
+  };
+
+  function normalizePreset(profile) {
+    const p = String((profile && profile.vendor_preset) || "").trim().toLowerCase();
+    if (PROFILE_PRESETS[p]) return p;
+    const url = String((profile && profile.provider_url) || "").toLowerCase();
+    const model = String((profile && (profile.model_codex || profile.model_upstream)) || "").toLowerCase();
+    if (p.startsWith("deepseek") || url.includes("deepseek.com")) {
+      return /pro/.test(model) ? "deepseek_v4_pro" : "deepseek_flash";
+    }
+    if (p === "agnes" || url.includes("agnes-ai.com")) return "agnes";
+    return "custom";
+  }
+
+  function syncVendorUI(presetKey) {
+    const preset = PROFILE_PRESETS[presetKey] || PROFILE_PRESETS.custom;
+    const locked = new Set(PRESET_LOCKED_FIELDS[presetKey] || ["vendor_preset"]);
+    $("f_vendor_preset").value = presetKey;
+    const badge = $("f_vendor_badge");
+    badge.textContent = preset.badge + " · " + preset.label;
+    badge.className = "vendor-chip " + preset.brand;
+    $("f_vendor_note").textContent = locked.size > 1
+      ? "模型与厂商已锁定 · 更换请新建"
+      : "厂商已锁定 · 更换请新建";
+    ["provider_name", "provider_url", "model_codex", "model_upstream", "wire_api", "image_mode"].forEach((name) => {
+      const el = $("f_" + name);
+      if (!el) return;
+      const isLocked = locked.has(name);
+      if (el.tagName === "SELECT") el.disabled = isLocked;
+      else el.readOnly = isLocked;
+      const field = el.closest(".field");
+      if (field) field.classList.toggle("locked", isLocked);
+    });
+    const imgSel = $("f_image_mode");
+    if (imgSel) {
+      Array.from(imgSel.options).forEach((opt) => {
+        if (presetKey === "agnes") opt.disabled = opt.value === "native" || opt.value === "strip";
+        else if (presetKey === "deepseek_flash") opt.disabled = opt.value !== "native";
+        else if (presetKey === "deepseek_v4_pro") opt.disabled = opt.value !== "strip";
+        else opt.disabled = false;
+      });
+      if (presetKey === "deepseek_flash") imgSel.value = "native";
+      if (presetKey === "deepseek_v4_pro") imgSel.value = "strip";
+    }
+    if (presetKey === "deepseek_flash" || presetKey === "deepseek_v4_pro") {
+      $("f_wire_api").value = "responses";
+    }
+    if (presetKey === "agnes" && imgSel && !["prepass", "bridge"].includes(imgSel.value)) {
+      imgSel.value = "prepass";
+    }
+    const visionLabel = $("f_vision_prepass") && $("f_vision_prepass").closest("label");
+    if (visionLabel) visionLabel.hidden = presetKey === "deepseek_flash" || presetKey === "deepseek_v4_pro";
+  }
+
   function esc(value) {
     return String(value == null ? "" : value)
       .replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;")
@@ -116,16 +239,18 @@
 
   function fillForm(profile) {
     if (!profile) return;
+    const presetValue = normalizePreset(profile);
+    const defaultImageMode = presetValue === "deepseek_flash" ? "native"
+      : presetValue === "deepseek_v4_pro" ? "strip" : "prepass";
     const values = {
       f_id: profile.id || "", f_name: profile.name || "",
-      f_vendor_preset: profile.vendor_preset || "custom",
       f_provider_name: profile.provider_name || "", f_provider_url: profile.provider_url || "",
       f_api_key: "", f_model_codex: profile.model_codex || "",
       f_model_upstream: profile.model_upstream || profile.model_codex || "",
       f_display_name: profile.display_name || "", f_wire_api: profile.wire_api || "responses",
       f_context_window: profile.context_window || 512000,
       f_max_output_tokens: profile.max_output_tokens || 65536,
-      f_image_mode: profile.image_mode || "prepass",
+      f_image_mode: profile.image_mode || defaultImageMode,
       f_upstream_proxy: profile.upstream_proxy || "",
       f_max_concurrent: profile.max_concurrent != null ? profile.max_concurrent : 1,
       f_min_interval: profile.min_interval != null ? profile.min_interval : 6.5,
@@ -141,8 +266,10 @@
       ["f_vision_prepass", "vision_prepass"],
       ["f_auto_continue", "auto_continue"],
     ].forEach(([id, key]) => { $(id).checked = features[key] !== false; });
+    syncVendorUI(presetValue);
     state.revealedKey = false;
     $("f_api_key").type = "password";
+    $("f_api_key").placeholder = profile.has_key ? "已保存，留空表示不修改" : "请输入 API Key";
     $("btnRevealKey").textContent = "显示";
     $("keyHint").textContent = profile.has_key ? "已保存：" + (profile.masked_key || "") : "未设置";
   }
@@ -206,7 +333,22 @@
     };
   }
 
+  function missingRequiredLabels() {
+    const required = [
+      ["f_name", "显示名称"],
+      ["f_provider_url", "Provider URL"],
+      ["f_model_codex", "Codex 模型名"],
+      ["f_model_upstream", "上游模型名"],
+    ];
+    return required.filter(([id]) => !String($(id).value || "").trim()).map(([, label]) => label);
+  }
+
   async function saveProfile(showToast) {
+    const missing = missingRequiredLabels();
+    if (missing.length) {
+      toast("请先填写：" + missing.join("、"), "error");
+      return null;
+    }
     const profile = formToProfile();
     const saved = await bridge("save_profile", { profile: profile });
     state.currentProfile = saved;
@@ -220,6 +362,7 @@
 
   async function applyProfile() {
     const saved = await saveProfile(false);
+    if (!saved) return;
     const result = await bridge("apply_profile", { profile_id: saved.id });
     if (result && result.ok === false) {
       toast("应用失败：" + (result.error || "已回滚"), "error");
@@ -231,9 +374,12 @@
   }
 
   async function testConnection() {
-    const id = $("f_id").value;
-    if (!id) { toast("请先保存配置", "error"); return; }
-    const result = await bridge("test_profile", { profile_id: id });
+    const profile = formToProfile();
+    if (!profile.provider_url || !profile.model_codex) {
+      toast("请先填写 Provider URL 和模型名", "error");
+      return;
+    }
+    const result = await bridge("test_profile", { profile_id: profile.id || null, profile });
     if (result.ok) toast("连接成功 · " + fmtDuration(result.duration_ms), "ok");
     else toast("连接失败 " + (result.status_code || "") + "：" + (result.error || ""), "error");
   }
@@ -473,6 +619,77 @@
     finally { state.polling = false; }
   }
 
+  function renderPresetGrid() {
+    $("presetGrid").innerHTML = PRESET_ORDER.map((key) => {
+      const preset = PROFILE_PRESETS[key];
+      const wide = key === "custom" ? " preset-wide" : "";
+      return `<button type="button" class="preset-card${wide}" data-preset="${esc(key)}">
+        <span class="preset-top">
+          <span class="preset-brand ${esc(preset.brand)}">${esc(preset.badge)}</span>
+          <span class="preset-name">${esc(preset.label)}</span>
+        </span>
+        <span class="preset-desc">${esc(preset.summary)}</span>
+        <span class="preset-meta">${esc(preset.meta)}</span>
+        <span class="preset-tags">${(preset.tags || []).map((tag) => `<span class="preset-tag">${esc(tag)}</span>`).join("")}</span>
+      </button>`;
+    }).join("");
+    $("presetGrid").querySelectorAll(".preset-card").forEach((btn) => {
+      btn.addEventListener("click", () => createProfileFromPreset(btn.dataset.preset));
+    });
+  }
+
+  function openNewProfileModal() {
+    renderPresetGrid();
+    $("newProfileModal").hidden = false;
+  }
+
+  function closeNewProfileModal() {
+    $("newProfileModal").hidden = true;
+  }
+
+  function uniqueProfileName(base) {
+    const names = new Set(state.profiles.map((p) => String(p.name || "")));
+    if (!names.has(base)) return base;
+    for (let i = 2; i < 1000; i++) {
+      if (!names.has(base + " " + i)) return base + " " + i;
+    }
+    return base + " " + Date.now();
+  }
+
+  async function createProfileFromPreset(presetKey) {
+    const preset = PROFILE_PRESETS[presetKey];
+    if (!preset) return;
+    const profile = {
+      name: uniqueProfileName(preset.name),
+      vendor_preset: presetKey,
+      provider_name: preset.provider_name,
+      provider_url: preset.provider_url,
+      wire_api: preset.wire_api || "responses",
+      model_codex: preset.model_codex,
+      model_upstream: preset.model_upstream,
+      display_name: preset.display_name,
+      context_window: preset.context_window,
+      max_output_tokens: preset.max_output_tokens,
+      image_mode: preset.image_mode,
+      upstream_proxy: preset.upstream_proxy || "",
+      max_concurrent: preset.max_concurrent,
+      min_interval: preset.min_interval,
+      rpm_limit: preset.rpm_limit,
+      retries: preset.retries,
+      features: { ...(preset.features || {}) },
+    };
+    try {
+      const saved = await bridge("save_profile", { profile });
+      closeNewProfileModal();
+      await refreshProfiles();
+      await selectProfile(saved.id);
+      const manual = presetKey === "openai" || presetKey === "custom";
+      toast("已创建「" + saved.name + "」" + (manual
+        ? "：请填写 URL、模型名与 Key 后保存"
+        : "：填写 API Key 后测试并保存"), "ok");
+    } catch (_) {}
+  }
+
   function bindEvents() {
     $("btnStart").addEventListener("click", async () => {
       await bridge("start_proxy", state.selectedProfileId ? { profile_id: state.selectedProfileId } : {});
@@ -486,12 +703,13 @@
       toast("代理已重启", "ok"); await refreshState();
     });
     $("btnOpenConfig").addEventListener("click", () => bridge("open_config_dir"));
-    $("btnNewProfile").addEventListener("click", async () => {
-      const profile = formToProfile();
-      profile.id = "";
-      profile.name = (profile.name || "新配置") + " 副本";
-      const saved = await bridge("save_profile", { profile });
-      await refreshProfiles(); await selectProfile(saved.id); toast("配置档已创建", "ok");
+    $("btnNewProfile").addEventListener("click", () => openNewProfileModal());
+    $("btnCloseNewProfile").addEventListener("click", closeNewProfileModal);
+    $("newProfileModal").addEventListener("click", (event) => {
+      if (event.target === $("newProfileModal")) closeNewProfileModal();
+    });
+    document.addEventListener("keydown", (event) => {
+      if (event.key === "Escape" && !$("newProfileModal").hidden) closeNewProfileModal();
     });
     $("btnCopyProfile").addEventListener("click", async () => {
       const id = state.selectedProfileId;
@@ -532,6 +750,7 @@
       else toast("复制失败", "error");
     });
     $("btnTestKey").addEventListener("click", testConnection);
+    $("btnApplyQuick").addEventListener("click", async () => { try { await saveProfile(true); } catch (_) {} });
     $("btnSaveProfile").addEventListener("click", async () => { try { await saveProfile(true); } catch (_) {} });
     $("btnApplyProfile").addEventListener("click", async () => { try { await applyProfile(); } catch (_) {} });
     $("btnRestoreCodex").addEventListener("click", async () => {

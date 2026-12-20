@@ -276,13 +276,34 @@ def ensure_openai_auth_required(text: str) -> Tuple[str, bool]:
     return updated, True
 
 
-def _reasoning_levels(profile: Dict[str, Any]):
-    levels = profile.get("reasoning_levels") or ["low", "medium", "high", "xhigh"]
+def _profile_provider_style(profile: Dict[str, Any]) -> str:
+    preset = str(profile.get("vendor_preset") or "").strip().lower()
+    url = str(profile.get("provider_url") or "").lower()
+    if preset.startswith("deepseek") or "deepseek.com" in url:
+        return "deepseek"
+    return "agnes"
+
+
+def _profile_input_modalities(profile: Dict[str, Any], style: str):
+    explicit = profile.get("input_modalities")
+    if isinstance(explicit, list) and explicit:
+        return [str(x) for x in explicit]
+    if style == "deepseek":
+        model = str(profile.get("model_codex") or profile.get("model_upstream") or "").lower()
+        # DeepSeek 文档：deepseek-flash 支持图片输入，deepseek-v4-pro 纯文本
+        return ["text", "image"] if "flash" in model else ["text"]
+    return ["text", "image"]
+
+
+def _reasoning_levels(profile: Dict[str, Any], style: str = "agnes"):
+    default_levels = ["low", "high", "max"] if style == "deepseek" else ["low", "medium", "high", "xhigh"]
+    levels = profile.get("reasoning_levels") or default_levels
     descriptions = {
         "low": "Fast responses",
         "medium": "Balanced speed and reasoning",
         "high": "Deeper reasoning",
         "xhigh": "Deepest reasoning",
+        "max": "Maximum reasoning depth",
     }
     return [{"effort": str(level), "description": descriptions.get(str(level), "Configured by Codex Spring")}
             for level in levels]
@@ -293,15 +314,26 @@ def update_models_document(document: Dict[str, Any], profile: Dict[str, Any]) ->
     models = document.get("models")
     if not isinstance(models, list):
         models = []
+    style = _profile_provider_style(profile)
     slug = profile.get("model_codex") or profile.get("model_upstream")
     index = next((i for i, m in enumerate(models) if isinstance(m, dict) and m.get("slug") == slug), -1)
+    template = next((m for m in models if isinstance(m, dict)), None)
     if index >= 0:
         entry = models[index]
-    elif models:
-        entry = copy.deepcopy(models[0])
+    elif template is not None:
+        # 新条目必须继承一份「合法条目」的完整 schema 模板：Codex 解析
+        # models.json 时要求 priority / experimental_supported_tools /
+        # base_instructions 等字段齐全，缺任何一个都会让整个目录解析失败、
+        # Codex 直接无法启动。
+        entry = copy.deepcopy(template)
+        priorities = [m.get("priority") for m in models
+                      if isinstance(m, dict) and isinstance(m.get("priority"), int)]
+        entry["priority"] = (max(priorities) if priorities else 0) + 1
     else:
         entry = {}
-    context = int(profile.get("context_window") or 512000)
+    context = int(profile.get("context_window") or (1048576 if style == "deepseek" else 512000))
+    modalities = _profile_input_modalities(profile, style)
+    compact_cap = 920000 if style == "deepseek" else 460000
     entry.update({
         "slug": slug,
         "display_name": profile.get("display_name") or profile.get("name") or slug,
@@ -310,14 +342,44 @@ def update_models_document(document: Dict[str, Any], profile: Dict[str, Any]) ->
         "supported_in_api": True,
         "context_window": context,
         "max_output_tokens": int(profile.get("max_output_tokens") or 65536),
-        "default_reasoning_level": "medium",
-        "supported_reasoning_levels": _reasoning_levels(profile),
+        "default_reasoning_level": "high" if style == "deepseek" else "medium",
+        "supported_reasoning_levels": _reasoning_levels(profile, style),
         "supports_parallel_tool_calls": True,
-        "input_modalities": ["text", "image"],
+        "input_modalities": modalities,
         "output_modalities": ["text"],
-        "auto_compact_token_limit": int(profile.get("auto_compact_token_limit") or min(460000, context * 9 // 10)),
-        "effective_context_window_percent": int(profile.get("effective_context_window_percent") or 90),
+        "auto_compact_token_limit": int(
+            profile.get("auto_compact_token_limit") or min(compact_cap, context * 9 // 10)),
+        "effective_context_window_percent": int(
+            profile.get("effective_context_window_percent") or (95 if style == "deepseek" else 90)),
     })
+    if style == "deepseek":
+        # Codex 侧能力声明（对齐 DeepSeek 官方 Codex 接入配置）；
+        # 用显式赋值而不是 setdefault：继承来的模板可能带着 Agnes 的
+        # shell_type=unified_exec / supports_reasoning_summaries=false 等值。
+        entry["prefer_websockets"] = False
+        entry["apply_patch_tool_type"] = "freeform"
+        entry["shell_type"] = "shell_command"
+        entry["web_search_tool_type"] = "text"
+        entry["supports_reasoning_summaries"] = True
+        entry["reasoning_summary_format"] = "experimental"
+        entry["default_reasoning_summary"] = "none"
+        entry["truncation_policy"] = {"mode": "tokens", "limit": 10000}
+        entry["support_verbosity"] = True
+        entry["default_verbosity"] = "low"
+        entry["minimal_client_version"] = "0.164.0"
+        entry["multi_agent_version"] = "v2"
+        entry["supports_search_tool"] = bool(profile.get("supports_search_tool", slug == "deepseek-flash"))
+        entry["supports_image_detail_original"] = "image" in modalities
+    # 兜底：旧版本生成过缺少必填字段的条目，修的时候一并补齐，
+    # 否则 models.json 整体无法解析，Codex 会启动失败。
+    if not isinstance(entry.get("priority"), int):
+        priorities = [m.get("priority") for m in models
+                      if isinstance(m, dict) and isinstance(m.get("priority"), int)]
+        entry["priority"] = (max(priorities) if priorities else 0) + 1
+    entry.setdefault("experimental_supported_tools", [])
+    if not entry.get("base_instructions") and template is not None and template is not entry:
+        if template.get("base_instructions"):
+            entry["base_instructions"] = template["base_instructions"]
     if index >= 0:
         models[index] = entry
     else:

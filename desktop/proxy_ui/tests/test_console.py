@@ -113,6 +113,108 @@ class ConfigStoreTests(unittest.TestCase):
             self.assertNotIn("sk-original-1234", json.dumps(listed))
             self.assertTrue(listed["has_key"])
 
+    def _new_store(self, tmp):
+        return ConfigStore(os.path.join(tmp, "profiles.json"), os.path.join(tmp, "config.toml"))
+
+    def test_new_profile_takes_selected_vendor_preset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._new_store(tmp)
+            created = store.save_profile({
+                "name": "DeepSeek Flash", "vendor_preset": "deepseek_flash",
+                "provider_name": "deepseek", "provider_url": "https://api.deepseek.com",
+                "wire_api": "responses", "model_codex": "deepseek-flash",
+                "model_upstream": "deepseek-flash", "display_name": "DeepSeek Flash",
+                "image_mode": "native", "api_key": "sk-ds-1",
+            })
+            self.assertEqual(created["vendor_preset"], "deepseek_flash")
+            self.assertEqual(created["provider_name"], "deepseek")
+            self.assertEqual(created["provider_url"], "https://api.deepseek.com")
+            self.assertEqual(created["model_codex"], "deepseek-flash")
+            self.assertEqual(created["wire_api"], "responses")
+            self.assertEqual(created["image_mode"], "native")
+            self.assertEqual(created["api_key"], "sk-ds-1")
+
+    def test_builtin_vendor_model_locked_after_creation(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._new_store(tmp)
+            created = store.save_profile({
+                "name": "DeepSeek Flash", "vendor_preset": "deepseek_flash",
+                "provider_name": "deepseek", "provider_url": "https://api.deepseek.com",
+                "wire_api": "responses", "model_codex": "deepseek-flash",
+                "model_upstream": "deepseek-flash", "image_mode": "native",
+                "api_key": "sk-ds-1", "context_window": 1048576,
+            })
+            updated = store.save_profile({
+                "id": created["id"], "vendor_preset": "agnes", "provider_name": "agnes",
+                "provider_url": "https://apihub.agnes-ai.com", "wire_api": "chat",
+                "model_codex": "agnes-3.0-flash", "model_upstream": "agnes-3.0-flash",
+                "image_mode": "prepass", "name": "改名后的配置", "api_key": "sk-ds-2",
+                "context_window": 777000, "max_concurrent": 2,
+            })
+            self.assertEqual(updated["vendor_preset"], "deepseek_flash")
+            self.assertEqual(updated["provider_name"], "deepseek")
+            self.assertEqual(updated["provider_url"], "https://api.deepseek.com")
+            self.assertEqual(updated["model_codex"], "deepseek-flash")
+            self.assertEqual(updated["model_upstream"], "deepseek-flash")
+            self.assertEqual(updated["wire_api"], "responses")
+            self.assertEqual(updated["image_mode"], "native")
+            self.assertEqual(updated["name"], "改名后的配置")
+            self.assertEqual(updated["api_key"], "sk-ds-2")
+            self.assertEqual(updated["context_window"], 777000)
+            self.assertEqual(updated["max_concurrent"], 2)
+
+    def test_agnes_identity_locked_but_image_mode_editable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._new_store(tmp)
+            profile = store.get_profile()
+            updated = store.save_profile({
+                "id": profile["id"], "vendor_preset": "deepseek_flash",
+                "provider_name": "deepseek", "provider_url": "https://api.deepseek.com",
+                "model_codex": "deepseek-flash", "model_upstream": "deepseek-flash",
+                "image_mode": "bridge", "api_key": "sk-agnes-new",
+            })
+            self.assertEqual(updated["vendor_preset"], "agnes")
+            self.assertEqual(updated["provider_name"], "agnes")
+            self.assertEqual(updated["model_codex"], "agnes-3.0-flash")
+            self.assertEqual(updated["image_mode"], "bridge")
+            self.assertEqual(updated["api_key"], "sk-agnes-new")
+
+    def test_custom_preset_locked_but_model_editable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            store = self._new_store(tmp)
+            created = store.save_profile({
+                "name": "OpenAI 兼容", "vendor_preset": "openai", "provider_name": "openai",
+                "provider_url": "https://api.example.com/v1", "model_codex": "model-a",
+                "model_upstream": "model-a", "api_key": "sk-a",
+            })
+            updated = store.save_profile({
+                "id": created["id"], "vendor_preset": "deepseek_flash",
+                "provider_name": "openai", "provider_url": "https://api.example.com/v1",
+                "model_codex": "model-b", "model_upstream": "model-b",
+            })
+            self.assertEqual(updated["vendor_preset"], "openai")
+            self.assertEqual(updated["provider_url"], "https://api.example.com/v1")
+            self.assertEqual(updated["model_codex"], "model-b")
+            self.assertEqual(updated["model_upstream"], "model-b")
+
+    def test_missing_vendor_preset_inferred(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "profiles.json")
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump({"version": 1, "active_profile_id": "old_a", "profiles": [
+                    {"id": "old_a", "name": "old", "provider_url": "https://api.deepseek.com",
+                     "model_codex": "deepseek-v4-pro"},
+                    {"id": "old_b", "name": "old2", "provider_url": "https://apihub.agnes-ai.com",
+                     "model_codex": "agnes-3.0-flash"},
+                    {"id": "old_c", "name": "old3", "provider_url": "https://example.com",
+                     "model_codex": "x"},
+                ]}, fh)
+            store = ConfigStore(path, os.path.join(tmp, "config.toml"))
+            presets = {p["id"]: p["vendor_preset"] for p in store.list_profiles()}
+            self.assertEqual(presets, {
+                "old_a": "deepseek_v4_pro", "old_b": "agnes", "old_c": "custom",
+            })
+
 
 class CodexSyncTests(unittest.TestCase):
     def test_config_sync_uses_proxy_managed(self):
@@ -489,6 +591,385 @@ class RuntimeTests(unittest.TestCase):
         headers = proxy_core.effective_headers({"Authorization": "Bearer sk-codex-login", "Accept": "json"})
         self.assertEqual(headers["Authorization"], "Bearer sk-user-key")
         self.assertEqual(headers["Accept"], "json")
+
+
+def _agnes_runtime_for_reset():
+    return Runtime.from_profile({
+        "id": "reset", "provider_name": "agnes", "provider_url": "https://apihub.agnes-ai.com",
+        "api_key": "", "model_codex": "agnes-3.0-flash", "model_upstream": "agnes-3.0-flash",
+        "vendor_preset": "agnes", "image_mode": "prepass",
+    })
+
+
+class DeepSeekProviderTests(unittest.TestCase):
+    """L1: DeepSeek 原生 Responses 直通（/responses、原生图片、custom 工具、能力目录）。"""
+
+    def tearDown(self):
+        proxy_core.bind_runtime(_agnes_runtime_for_reset())
+
+    def _bind(self, preset="deepseek_flash", model="deepseek-flash", image_mode=None, url="https://api.deepseek.com"):
+        profile = {
+            "id": "ds", "vendor_preset": preset, "provider_name": "deepseek",
+            "provider_url": url, "api_key": "sk-ds-key", "model_codex": model,
+            "model_upstream": model, "display_name": model,
+        }
+        if image_mode:
+            profile["image_mode"] = image_mode
+        rt = Runtime.from_profile(profile)
+        proxy_core.bind_runtime(rt)
+        return rt
+
+    def test_runtime_style_and_default_image_mode(self):
+        flash = Runtime.from_profile({
+            "id": "ds", "vendor_preset": "deepseek_flash", "provider_url": "https://api.deepseek.com",
+            "api_key": "k", "model_codex": "deepseek-flash", "model_upstream": "deepseek-flash",
+        })
+        self.assertEqual(flash.provider_style, "deepseek")
+        self.assertEqual(flash.image_mode, "native")
+        pro = Runtime.from_profile({
+            "id": "ds", "vendor_preset": "deepseek_v4_pro", "provider_url": "https://api.deepseek.com",
+            "api_key": "k", "model_codex": "deepseek-v4-pro", "model_upstream": "deepseek-v4-pro",
+        })
+        self.assertEqual(pro.image_mode, "strip")
+        # 手工 profile 仅填 deepseek.com URL 也识别为 deepseek 风格
+        by_url = Runtime.from_profile({
+            "id": "ds", "vendor_preset": "custom", "provider_url": "https://api.deepseek.com",
+            "api_key": "k", "model_codex": "deepseek-flash", "model_upstream": "deepseek-flash",
+        })
+        self.assertEqual(by_url.provider_style, "deepseek")
+
+    def test_upstream_url_strips_v1_and_model_mapping(self):
+        self._bind(url="https://api.deepseek.com/v1")
+        self.assertEqual(proxy_core._upstream_url("/v1/responses"), "https://api.deepseek.com/responses")
+        self.assertEqual(proxy_core._upstream_url("/v1/chat/completions"), "https://api.deepseek.com/chat/completions")
+        self.assertEqual(proxy_core.map_model("gpt-5.2"), "deepseek-flash")
+        self.assertEqual(proxy_core.map_model("agnes-3.0-flash"), "deepseek-flash")
+        self.assertEqual(proxy_core.map_model("deepseek-v4-pro"), "deepseek-v4-pro")
+        # Agnes 路径保持原样
+        proxy_core.bind_runtime(_agnes_runtime_for_reset())
+        self.assertEqual(proxy_core._upstream_url("/v1/responses"), "https://apihub.agnes-ai.com/v1/responses")
+        self.assertEqual(proxy_core.map_model("agnes-3.0-flash"), "agnes-3.0-flash")
+
+    def test_sanitize_deepseek_native_keeps_images_and_custom_items(self):
+        payload = {"input": [
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "看这张图"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ]},
+            {"type": "custom_tool_call", "call_id": "c1", "name": "apply_patch", "input": "*** Begin Patch"},
+            {"type": "custom_tool_call_output", "call_id": "c1", "output": [
+                {"type": "input_text", "text": "done"},
+                {"type": "input_image", "image_url": "data:image/png;base64,BBBB"},
+            ]},
+            {"type": "function_call_output", "call_id": "c2", "output": [
+                {"type": "output_text", "text": "tool ok"},
+            ]},
+            {"type": "reasoning", "id": "rs_1", "summary": [{"type": "summary_text", "text": "s"}],
+             "content": [{"type": "reasoning_text", "text": "先看代码"}],
+             "encrypted_content": "cipher",
+             "internal_chat_message_metadata_passthrough": {"turn": 1}},
+            {"type": "web_search_call", "id": "ws_1", "status": "completed"},
+            {"type": "local_shell_call", "id": "sh_1"},
+        ]}
+        changed, notes, extracted = proxy_core.sanitize_input(
+            payload, provider="deepseek", image_mode="native")
+        self.assertTrue(changed)
+        types = [it.get("type") for it in payload["input"]]
+        self.assertEqual(types, ["message", "custom_tool_call", "custom_tool_call_output",
+                                 "function_call_output", "reasoning", "web_search_call"])
+        img_types = [seg.get("type") for seg in payload["input"][0]["content"]]
+        self.assertEqual(img_types, ["input_text", "input_image"])
+        self.assertEqual([seg.get("type") for seg in payload["input"][2]["output"]],
+                         ["input_text", "input_image"])
+        # function_call_output 不被压扁成字符串
+        self.assertIsInstance(payload["input"][3]["output"], list)
+        reasoning = payload["input"][4]
+        self.assertEqual(set(reasoning.keys()), {"type", "id", "content"})
+        self.assertEqual(reasoning["content"][0]["text"], "先看代码")
+        self.assertNotIn("internal_chat_message_metadata_passthrough", json.dumps(payload))
+
+    def test_sanitize_deepseek_strip_replaces_images_for_text_only_model(self):
+        payload = {"input": [
+            {"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "看图"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ]},
+            {"type": "function_call_output", "call_id": "c1", "output": [
+                {"type": "input_image", "image_url": "data:image/png;base64,BBBB"},
+            ]},
+            {"type": "custom_tool_call", "call_id": "c2", "name": "apply_patch", "input": "x"},
+        ]}
+        changed, notes, _ = proxy_core.sanitize_input(payload, provider="deepseek", image_mode="strip")
+        self.assertTrue(changed)
+        self.assertNotIn("input_image", json.dumps(payload))
+        self.assertEqual(payload["input"][0]["content"][1],
+                         {"type": "input_text", "text": proxy_core.IMAGE_OMIT_TEXT})
+        self.assertEqual(payload["input"][1]["output"][0]["text"], proxy_core.IMAGE_OMIT_TEXT)
+        self.assertEqual(payload["input"][2]["type"], "custom_tool_call")
+
+    def test_flatten_tools_deepseek_keeps_native_tool_types(self):
+        tools = [
+            {"type": "function", "name": "read", "parameters": {}},
+            {"type": "custom", "name": "apply_patch", "description": "patch"},
+            {"type": "web_search"},
+            {"type": "web_search_preview"},
+            {"type": "tool_search", "execution": "client"},
+            {"type": "deepseek_web_search"},
+            {"type": "namespace", "name": "ns", "tools": [{"type": "function", "name": "sub", "parameters": {}}]},
+        ]
+        out, ns_map = proxy_core.flatten_tools(tools, provider="deepseek")
+        self.assertEqual([t.get("type") for t in out],
+                         ["function", "custom", "web_search", "web_search", "tool_search",
+                          "deepseek_web_search", "function"])
+        self.assertEqual(out[1]["name"], "apply_patch")
+        self.assertEqual(out[-1]["name"], "ns__sub")
+        self.assertEqual(ns_map, {"ns__sub": "ns"})
+        # Agnes 仍把 web_search 改名为 web_search_preview
+        agnes_out, _ = proxy_core.flatten_tools([{"type": "web_search"}], provider="agnes")
+        self.assertEqual(agnes_out[0]["type"], "web_search_preview")
+
+    def test_rewrite_request_deepseek_native_image_stays_responses(self):
+        self._bind(preset="deepseek_flash", model="deepseek-flash", image_mode="native")
+        body = json.dumps({
+            "model": "gpt-5.2", "instructions": "You are Codex.", "stream": True,
+            "input": [{"type": "message", "role": "user", "content": [
+                {"type": "input_text", "text": "修这个重叠"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+            ]}],
+            "tools": [{"type": "custom", "name": "apply_patch"}],
+        }).encode()
+        new_body, ns_map, changed, chat_mode = proxy_core.rewrite_request(body, "deepseek-flash")
+        out = json.loads(new_body)
+        self.assertTrue(changed)
+        self.assertFalse(chat_mode)  # 不切 Chat 协议桥
+        self.assertEqual(out["model"], "deepseek-flash")
+        self.assertNotIn("messages", out)
+        self.assertEqual(out["input"][0]["content"][1]["type"], "input_image")
+        self.assertEqual(out["tools"][0]["type"], "custom")
+        self.assertIn(proxy_core.TURN_RULE_MARK, out["instructions"])
+
+    def test_models_document_deepseek_capabilities(self):
+        doc = {"models": [{
+            "slug": "agnes-3.0-flash", "display_name": "Agnes", "base_instructions": "KEEP AGNES",
+            "priority": 1, "experimental_supported_tools": [], "context_window": 512000,
+        }]}
+        flash = {
+            "vendor_preset": "deepseek_flash", "model_codex": "deepseek-flash",
+            "model_upstream": "deepseek-flash", "display_name": "DeepSeek Flash",
+            "context_window": 1048576,
+        }
+        result = update_models_document(doc, flash)
+        entry = next(m for m in result["models"] if m["slug"] == "deepseek-flash")
+        self.assertEqual(entry["input_modalities"], ["text", "image"])
+        self.assertEqual(entry["context_window"], 1048576)
+        self.assertEqual([l["effort"] for l in entry["supported_reasoning_levels"]], ["low", "high", "max"])
+        self.assertEqual(entry["default_reasoning_level"], "high")
+        self.assertEqual(entry["apply_patch_tool_type"], "freeform")
+        self.assertEqual(entry["shell_type"], "shell_command")
+        self.assertTrue(entry["supports_search_tool"])
+        self.assertTrue(entry["supports_image_detail_original"])
+        self.assertTrue(entry["supports_reasoning_summaries"])
+        # Codex 解析 models.json 的必填字段：缺任意一个都会导致整个目录解析失败、
+        # Codex 无法启动（v0.5.2 修复的回归点）
+        self.assertEqual(entry["priority"], 2)
+        self.assertEqual(entry["experimental_supported_tools"], [])
+        # base_instructions 必须继承（Codex 要求 base_instructions 或 model_messages）
+        self.assertEqual(entry["base_instructions"], "KEEP AGNES")
+        # 原有 Agnes 条目保持不动
+        self.assertEqual(result["models"][0]["base_instructions"], "KEEP AGNES")
+
+        pro = {
+            "vendor_preset": "deepseek_v4_pro", "model_codex": "deepseek-v4-pro",
+            "model_upstream": "deepseek-v4-pro", "display_name": "DeepSeek V4 Pro",
+            "context_window": 1048576,
+        }
+        result2 = update_models_document(result, pro)
+        pro_entry = next(m for m in result2["models"] if m["slug"] == "deepseek-v4-pro")
+        self.assertEqual(pro_entry["input_modalities"], ["text"])
+        self.assertFalse(pro_entry["supports_search_tool"])
+        self.assertFalse(pro_entry["supports_image_detail_original"])
+
+    def test_models_document_repairs_legacy_entry_missing_required_fields(self):
+        """旧版本生成的不完整条目（缺 priority/experimental_supported_tools/base_instructions）
+        在下次同步时必须被补全，否则 Codex 启动解析 models.json 直接报错。"""
+        doc = {"models": [
+            {"slug": "agnes-3.0-flash", "priority": 1, "experimental_supported_tools": [],
+             "base_instructions": "CODEX BASE"},
+            {"slug": "deepseek-flash", "display_name": "DeepSeek Flash", "context_window": 1048576},
+        ]}
+        profile = {"vendor_preset": "deepseek_flash", "model_codex": "deepseek-flash",
+                   "model_upstream": "deepseek-flash", "display_name": "DeepSeek Flash"}
+        result = update_models_document(doc, profile)
+        entry = next(m for m in result["models"] if m["slug"] == "deepseek-flash")
+        self.assertIsInstance(entry["priority"], int)
+        self.assertEqual(entry["priority"], 2)
+        self.assertEqual(entry["experimental_supported_tools"], [])
+        self.assertEqual(entry["base_instructions"], "CODEX BASE")
+        self.assertEqual(entry["shell_type"], "shell_command")
+
+    def test_relay_stream_accepts_response_incomplete_as_terminal(self):
+        """DeepSeek 以 response.incomplete 收尾（达到 max_output_tokens）不是错误。"""
+        class FakeResp:
+            def __init__(self, raw):
+                self.raw = raw
+
+            def read(self, n=4096):
+                if self.raw:
+                    out, self.raw = self.raw[:n], self.raw[n:]
+                    return out
+                return b""
+
+            def close(self):
+                pass
+
+        rt = Runtime(profile_id="ds_inc", vendor_preset="deepseek_flash", provider_name="deepseek",
+                     upstream="https://api.deepseek.com", api_key="k", model_codex="deepseek-flash",
+                     model_upstream="deepseek-flash", image_mode="native", min_interval=0.0)
+        proxy_core.bind_runtime(rt)
+        proxy_core.set_request_context(rt, "req_ds_incomplete", "POST", "/v1/responses")
+        handler = proxy_core.Handler.__new__(proxy_core.Handler)
+        handler.path = "/v1/responses"
+        handler.wfile = io.BytesIO()
+        handler.close_connection = False
+        events = [
+            {"type": "response.created", "response": {"id": "r1", "status": "in_progress", "output": []}},
+            {"type": "response.output_text.delta", "delta": "已完成的正文"},
+            {"type": "response.output_text.done", "text": "已完成的正文"},
+            {"type": "response.incomplete", "response": {"id": "r1", "status": "incomplete", "output": [],
+                                                          "incomplete_details": {"reason": "max_output_tokens"}}},
+        ]
+        raw = b"\n\n".join(b"data: " + json.dumps(e, ensure_ascii=False).encode() for e in events) + b"\n\n"
+        body = json.dumps({"model": "deepseek-flash", "input": []}).encode()
+        handler._relay_stream_impl(FakeResp(raw), body, {}, {}, time.monotonic(), 0)
+        out = handler.wfile.getvalue()
+        self.assertIn(b'"type": "response.incomplete"', out)
+        self.assertNotIn(b"upstream_stream_incomplete", out)
+        self.assertEqual(proxy_core._thread_ctx.status, "success")
+
+    def test_health_models_url_deepseek(self):
+        from proxy_ui.health import models_url
+        self.assertEqual(models_url("https://api.deepseek.com", "deepseek_flash"),
+                         "https://api.deepseek.com/models")
+        self.assertEqual(models_url("https://api.deepseek.com/v1", "deepseek_v4_pro"),
+                         "https://api.deepseek.com/models")
+        self.assertEqual(models_url("https://apihub.agnes-ai.com"), "https://apihub.agnes-ai.com/v1/models")
+
+    def test_console_test_profile_uses_form_key_and_values(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            service = ConsoleService(tmp, port=free_port())
+            service.call("save_profile", {"profile": {
+                "id": "ds_test", "name": "DeepSeek Flash", "vendor_preset": "deepseek_flash",
+                "provider_name": "deepseek", "provider_url": "https://api.deepseek.com",
+                "model_codex": "deepseek-flash", "model_upstream": "deepseek-flash",
+                "api_key": "",
+            }})
+            captured = {}
+
+            def fake_test(profile):
+                captured.update(profile)
+                return {"ok": True, "status_code": 200, "duration_ms": 1, "error": ""}
+
+            with mock.patch("proxy_ui.api.test_profile", side_effect=fake_test):
+                resp = service.call("test_profile", {
+                    "profile_id": "ds_test",
+                    "profile": {"api_key": "sk-form-key", "provider_url": "https://api.deepseek.com",
+                                "model_codex": "deepseek-flash"},
+                })
+            self.assertTrue(resp["ok"], resp)
+            self.assertEqual(captured.get("api_key"), "sk-form-key")
+            # 表单未提交 Key 时回退到已保存的 Key
+            captured.clear()
+            service.call("save_profile", {"profile": {"id": "ds_test", "api_key": "sk-saved-key"}})
+            with mock.patch("proxy_ui.api.test_profile", side_effect=fake_test):
+                service.call("test_profile", {"profile_id": "ds_test", "profile": {"api_key": ""}})
+            self.assertEqual(captured.get("api_key"), "sk-saved-key")
+            # 未保存（id 不存在）也能用表单值测试
+            captured.clear()
+            with mock.patch("proxy_ui.api.test_profile", side_effect=fake_test):
+                resp = service.call("test_profile", {
+                    "profile_id": "missing_id",
+                    "profile": {"provider_url": "https://api.deepseek.com",
+                                "model_codex": "deepseek-flash", "api_key": "sk-unsaved"},
+                })
+            self.assertTrue(resp["ok"], resp)
+            self.assertEqual(captured.get("api_key"), "sk-unsaved")
+            self.assertEqual(captured.get("provider_url"), "https://api.deepseek.com")
+
+
+class DeepSeekRelayTests(unittest.TestCase):
+    """端到端：DeepSeek 风格运行时把 /v1/responses 归一成 /responses 并保留原生图片与工具。"""
+
+    class _CaptureHandler(BaseHTTPRequestHandler):
+        protocol_version = "HTTP/1.1"
+        captured = []
+
+        def log_message(self, fmt, *args):
+            pass
+
+        def do_POST(self):
+            length = int(self.headers.get("Content-Length") or 0)
+            raw = self.rfile.read(length)
+            DeepSeekRelayTests._CaptureHandler.captured.append({
+                "path": self.path,
+                "auth": self.headers.get("Authorization", ""),
+                "body": raw,
+            })
+            payload = json.dumps({"id": "resp_ds", "object": "response", "status": "completed",
+                                  "model": "deepseek-flash", "output": []}).encode("utf-8")
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(payload)))
+            self.end_headers()
+            self.wfile.write(payload)
+
+    def test_relay_uses_root_responses_and_keeps_native_image(self):
+        DeepSeekRelayTests._CaptureHandler.captured.clear()
+        upstream = ThreadingHTTPServer(("127.0.0.1", 0), self._CaptureHandler)
+        upstream_thread = threading.Thread(target=upstream.serve_forever, daemon=True)
+        upstream_thread.start()
+        proxy_port = free_port()
+        runtime = Runtime.from_profile({
+            "id": "ds_it", "vendor_preset": "deepseek_flash", "provider_name": "deepseek",
+            "provider_url": "http://127.0.0.1:%d/v1" % upstream.server_address[1],
+            "api_key": "sk-ds-test", "model_codex": "deepseek-flash", "model_upstream": "deepseek-flash",
+            "image_mode": "native", "upstream_proxy": "", "min_interval": 0, "rpm_limit": 0,
+            "max_concurrent": 2, "retries": 1,
+        })
+        server = proxy_core.make_server(runtime, host="127.0.0.1", port=proxy_port)
+        thread = threading.Thread(target=server.serve_forever, daemon=True)
+        thread.start()
+        try:
+            opener = proxy_core.urllib.request.build_opener(proxy_core.urllib.request.ProxyHandler({}))
+            body = json.dumps({
+                "model": "deepseek-flash", "stream": False,
+                "input": [{"type": "message", "role": "user", "content": [
+                    {"type": "input_text", "text": "看图"},
+                    {"type": "input_image", "image_url": "data:image/png;base64,AAAA"},
+                ]}],
+                "tools": [{"type": "custom", "name": "apply_patch"}],
+            }).encode()
+            req = proxy_core.urllib.request.Request(
+                "http://127.0.0.1:%d/v1/responses" % proxy_port, data=body, method="POST",
+                headers={"Content-Type": "application/json", "Authorization": "Bearer codex-login"},
+            )
+            resp = opener.open(req, timeout=5)
+            self.assertEqual(resp.status, 200)
+            resp.read()
+            resp.close()
+            self.assertEqual(len(self._CaptureHandler.captured), 1)
+            cap = self._CaptureHandler.captured[0]
+            self.assertEqual(cap["path"], "/responses")
+            self.assertEqual(cap["auth"], "Bearer sk-ds-test")
+            sent = json.loads(cap["body"])
+            self.assertEqual(sent["model"], "deepseek-flash")
+            self.assertEqual(sent["input"][0]["content"][1]["type"], "input_image")
+            self.assertEqual(sent["tools"][0]["type"], "custom")
+        finally:
+            server.shutdown()
+            server.server_close()
+            upstream.shutdown()
+            upstream.server_close()
+            proxy_core.bind_runtime(_agnes_runtime_for_reset())
 
 
 class ControllerIntegrationTests(unittest.TestCase):

@@ -34,6 +34,34 @@ DEFAULT_ALIASES = [
 ]
 
 
+DEEPSEEK_BASE_URL = "https://api.deepseek.com"
+DEEPSEEK_FLASH = "deepseek-flash"
+DEEPSEEK_V4_PRO = "deepseek-v4-pro"
+DEEPSEEK_MODELS = (DEEPSEEK_FLASH, DEEPSEEK_V4_PRO)
+
+
+def detect_provider_style(vendor_preset: str = "", provider_url: str = "") -> str:
+    """Resolve the request-compatibility style.
+
+    DeepSeek speaks native Responses (/responses without the /v1 prefix) and
+    supports custom apply_patch / web_search tools plus native input_image, so
+    it must not inherit Agnes-specific cleaning. Detection accepts both the
+    preset id (deepseek / deepseek_flash / deepseek_v4_pro) and a deepseek.com
+    provider URL for hand-made profiles.
+    """
+    preset = (vendor_preset or "").strip().lower()
+    url = (provider_url or "").lower()
+    if preset.startswith("deepseek") or "deepseek.com" in url:
+        return "deepseek"
+    return "agnes"
+
+
+def default_image_mode(style: str, model_upstream: str = "") -> str:
+    if style == "deepseek":
+        return "native" if "flash" in (model_upstream or "").lower() else "strip"
+    return "prepass"
+
+
 @dataclass
 class Runtime:
     profile_id: str
@@ -43,6 +71,7 @@ class Runtime:
     model_codex: str
     model_upstream: str
     wire_api: str = "responses"
+    vendor_preset: str = "agnes"
     display_name: str = ""
     port: int = 15721
     image_mode: str = "prepass"
@@ -72,6 +101,9 @@ class Runtime:
         features = dict(DEFAULT_FEATURES)
         features.update(profile.get("features") or {})
         model_upstream = profile.get("model_upstream") or profile.get("model_codex") or ""
+        vendor_preset = profile.get("vendor_preset") or "agnes"
+        style = detect_provider_style(vendor_preset, profile.get("provider_url") or "")
+        image_mode = profile.get("image_mode") or default_image_mode(style, model_upstream)
         aliases = {name: model_upstream for name in DEFAULT_ALIASES}
         for name, target in (profile.get("model_aliases") or {}).items():
             aliases[name] = target
@@ -83,9 +115,10 @@ class Runtime:
             model_codex=profile.get("model_codex") or model_upstream,
             model_upstream=model_upstream,
             wire_api=profile.get("wire_api", "responses"),
+            vendor_preset=vendor_preset,
             display_name=profile.get("display_name") or profile.get("name") or model_upstream,
             port=port,
-            image_mode=profile.get("image_mode", "prepass"),
+            image_mode=image_mode,
             max_concurrent=int(profile.get("max_concurrent", 1)),
             min_interval=float(profile.get("min_interval", 6.5)),
             rpm_limit=int(profile.get("rpm_limit", 9)),
@@ -103,6 +136,10 @@ class Runtime:
                 "errors": 0,
             },
         )
+
+    @property
+    def provider_style(self) -> str:
+        return detect_provider_style(self.vendor_preset, self.upstream)
 
     @property
     def drop_reasoning(self) -> bool:

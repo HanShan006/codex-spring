@@ -2,6 +2,29 @@
 
 本项目的所有重要变更都记录在这里。格式遵循 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.0.0/)。
 
+## [Unreleased]
+
+### Added
+- **桌面控制台接入 DeepSeek（L1：`deepseek-flash` / `deepseek-v4-pro`）**：
+  - 新增两个厂商预设：`DeepSeek Flash（原生图片）` 与 `DeepSeek V4 Pro（纯文本）`。选中后自动填入 `https://api.deepseek.com`、模型名、1M 上下文、推理档位 `low/high/max`、推荐限流（最小间隔 `0`、RPM 上限 `0` 关闭滑动窗口、并发 `4`、重试 `4`、上游代理留空直连）与图片模式（Flash `native` / V4 Pro `strip`），`API Key` 仍只在控制台保存。
+  - **DeepSeek 原生 Responses 直通**：转发前自动去掉 Codex 的 `/v1` 前缀（`/v1/responses → /responses`、`/v1/chat/completions → /chat/completions`、`/v1/models → /models`），Provider URL 以 `/v1` 结尾时也会归一；Key 测试按钮改走 `GET /models`。
+  - **按供应商切换兼容层**：`Runtime` 新增 `vendor_preset` 与 `provider_style`（由预设或 `deepseek.com` URL 识别）。Agnes 保持原有清洗；DeepSeek 走原生透传——`sanitize_input` 保留 `message` 原生 `input_image` 与 `function_call_output` 内容块列表、保留 `custom_tool_call(_output)` / `web_search_call` / `tool_search_call(_output)` 等 item，`reasoning` 只保留 `type/id/content`（剥掉 DeepSeek 不支持的 `summary` / `encrypted_content`）；`flatten_tools` 保留 `custom apply_patch`、`web_search`、`tool_search`、`deepseek_web_search` / `deepseek_read_url`（仅把旧名 `web_search_preview` 映射为 `web_search`），`namespace` 仍展平；`map_model` 将旧会话的 `agnes-*` / `gpt-*` 归一到当前 DeepSeek 模型。
+  - **图片策略**：新增 `image_mode = native`（原生 `input_image` 直发 `/responses`，不转写、不触发 Chat 桥）与 `strip`（纯文本模型把 message / 工具输出里的图片替换为 `[图片已省略：当前模型不支持图片输入]`）；`prepass` / `bridge` 保留。
+  - **模型目录同步**：`update_models_document` 按供应商写能力字段——DeepSeek Flash 声明 `input_modalities: ["text","image"]`、`supports_image_detail_original: true`、`supports_search_tool: true`、`apply_patch_tool_type: "freeform"`、`web_search_tool_type: "text"`、`reasoning_summary_format: "experimental"`、`minimal_client_version: "0.164.0"`；V4 Pro 声明纯文本 `["text"]`、`supports_search_tool: false`、`supports_image_detail_original: false`；默认 `context_window` 1048576、`auto_compact_token_limit` 约 920K、推理档位 `low/high/max`、默认 `high`；新条目必须从现有合法条目复制完整 schema 模板（Codex 解析 `models.json` 时要求 `priority` / `experimental_supported_tools` / `base_instructions` 等必填字段齐全，缺任何一个都会导致整个目录解析失败）。
+  - **流式结束兼容**：将 DeepSeek 的 `response.incomplete`（达到 `max_output_tokens` 截断）与 `response.completed` / `response.failed` 一样视为终止事件，不再误报 `upstream_stream_incomplete`；SSE 解析同时兼容 `data:` 紧凑写法与仅带 `event` 字段的事件 JSON。
+  - 控制台图片模式下拉新增 `native` / `strip` 选项；厂商预设切换时自动填充推荐默认值且不覆盖 API Key。README 新增「接入 DeepSeek（Flash / V4 Pro）」章节（含能力差异、官方扩展项未自动写入说明）；桌面测试由 38 项增至 48 项（新增 10 项 DeepSeek 回归：风格/默认模式、路径归一、原生/纯文本图片清洗、工具透传、重写不切桥、模型目录、`/models` URL、`response.incomplete` 终止、真实代理端到端验证 `/responses` + `input_image` + `custom` 工具），CLI 27 项保持全绿。
+
+### Fixed
+- **Codex 无法启动（DeepSeek 配置后重启，启动日志 `Desktop startup policy read failed phase=policy-read reason=config`）**：`update_models_document` 为 DeepSeek 新建 `models.json` 条目时用了空字典（`entry = {}`），缺少 Codex 要求的必填字段，退出后 `codex login status` 报 `failed to parse model_catalog_json ... missing field \`priority\``，补上 `priority` 后又依次缺 `experimental_supported_tools` 与 `base_instructions`（或 `model_messages.instructions_template`），整个模型目录解析失败，桌面端 15:27 重启后起不来。现在新条目改为深拷贝一条现有合法条目作模板（继承 `base_instructions`、`experimental_supported_tools`、`availability_nux` 等 schema 字段，分配递增的 `priority`），DeepSeek 能力字段（`shell_type` / `supports_reasoning_summaries` / `multi_agent_version` / `apply_patch_tool_type` 等）改为显式赋值而非 `setdefault`（避免继承到 Agnes 的 `unified_exec` 等值），并在同步旧条目时自动补齐缺失的 `priority` / `experimental_supported_tools` / `base_instructions`。新增 1 项「旧不完整条目修复」回归测试并更新 DeepSeek 能力断言，桌面端 55 项 + CLI 27 项全绿；已用修好的函数修复本机 `~/.codex/models.json`，`codex exec --model deepseek-flash` 端到端返回正常。
+- **控制台「测试」按钮失败（DeepSeek 填完 Key 直接点测试报 401）**：前端此前只传 `profile_id`，后端读取的是已保存的配置——新建配置档后填的 API Key 尚未保存，测试发出去的是空 Key，DeepSeek 返回 `401 Authentication Fails`。现在前端把表单当前值（URL、模型名、厂商预设与刚输入的 API Key）一并传给 `test_profile`，后端用「表单值覆盖已保存值、表单 Key 留空则回退已保存 Key」的规则组装测试配置，未保存的新档也能直接测试；同时在 API Key 行的「测试」旁新增「应用」快捷按钮：只把当前表单与刚填的 API Key 保存进控制台配置（`profiles.json`），不写 Codex、不重启代理。要让新配置对正在运行的代理生效，仍用底部「保存并应用到 Codex」（写 `config.toml` / `models.json` 并重启内嵌代理）。新增 1 项回归测试（表单 Key 生效、留空回退已保存 Key、未保存 id 也能测试），桌面端 54 项 + CLI 27 项全绿。
+
+### Changed
+- **桌面控制台配置档改为「新建时先选模型厂商、创建后锁定」**：原流程先点「新建」复制当前配置档、再到表单下拉里切厂商，既像"先新建再选模型"，又容易误改当前配置档；切预设还会直接覆盖 URL / 模型等字段。现在：
+  - 点「新建」弹出厂商卡片（Agnes 3.0 Flash、DeepSeek Flash、DeepSeek V4 Pro、OpenAI 兼容、Custom），卡片显示默认模型、能力标签与地址；选中后按该厂商的推荐默认值创建**新**配置档（重名自动加序号），也不再复制当前配置。
+  - 表单移除「厂商预设」下拉，改为只读的厂商徽标 + 「创建后锁定模型与厂商 · 更换请新建」提示；内置预设（Agnes / DeepSeek）的 Provider 名称、Provider URL、Codex 模型名、上游模型名只读；DeepSeek 额外锁定 `wire_api=responses` 与图片模式（Flash `native` / V4 Pro `strip`）；Agnes 图片模式只开放 `prepass` / `bridge`；DeepSeek 隐藏无效的「图片前置理解」开关；OpenAI 兼容 / Custom 仅锁定厂商，其余字段可编辑。
+  - 后端 `ConfigStore` 强制锁定：已有配置档的 `vendor_preset` 永远保留原值；内置预设还忽略对 `provider_name`、`provider_url`、`model_codex`、`model_upstream` 以及 DeepSeek 的 `wire_api` / `image_mode` 的修改（仍允许改 API Key、名称、上下文、限流等）；旧配置档缺少 `vendor_preset` 时按 URL / 模型名推断（`deepseek.com` + `v4-pro` → `deepseek_v4_pro`，`agnes` → `agnes`，其余 → `custom`）。
+  - 保存前校验显示名称、Provider URL、Codex 模型名、上游模型名非空，缺失时提示并阻止保存/应用。新增 5 项回归测试（新建按预设、内置预设锁定、Agnes 锁定身份但可改图片模式、Custom 仅锁厂商、旧配置推断），桌面端测试 48 → 53 项，CLI 27 项保持全绿；README 同步更新流程与 FAQ。
+
 ## [0.5.1] - 2026-12-16
 
 ### Added

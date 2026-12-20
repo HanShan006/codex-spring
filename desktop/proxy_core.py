@@ -103,6 +103,20 @@ KEEP_BRIDGE_REASONING = os.environ.get("AGNES_KEEP_BRIDGE_REASONING", "0") == "1
 #   工具调用/流式/SSE 全程原生 Responses，不再做协议桥与 SSE 转写。
 # bridge（旧）：整条会话切 Chat + SSE 转回 Responses。带图长任务易"承诺不执行"。
 IMAGE_MODE = os.environ.get("AGNES_IMAGE_MODE", "prepass").lower()
+# 供应商协议风格：
+#   agnes    — 现有兼容层（严格 input 白名单、namespace 展平、web_search 改名、prepass 视觉转写）
+#   deepseek — 原生 Responses 直通 /responses（去掉 Codex 的 /v1 前缀），保留 custom
+#              apply_patch / web_search / tool_search / deepseek_* 工具与 input_image，
+#              item 白名单按 DeepSeek 文档（支持 custom_tool_call(_output) / web_search_call
+#              / tool_search_call(_output) / reasoning）
+PROVIDER_STYLE = "agnes"
+IMAGE_OMIT_TEXT = "[图片已省略：当前模型不支持图片输入]"
+DEEPSEEK_INPUT_ITEMS = {
+    "message", "function_call", "function_call_output",
+    "custom_tool_call", "custom_tool_call_output", "reasoning",
+    "web_search_call", "tool_search_call", "tool_search_output",
+}
+DEEPSEEK_REASONING_FIELDS = ("type", "id", "content")
 # 图片理解用的提示词：只提取客观信息，禁止承诺/计划，避免污染主会话的"承诺不执行"
 VISION_PROMPT = (
     "请用中文详细描述这张图片的内容，供另一个只能看到文字的 AI 助手继续执行任务。"
@@ -241,7 +255,7 @@ def _new_request_id():
 def bind_runtime(rt):
     """Bind a Runtime snapshot to this proxy process."""
     global CURRENT_RUNTIME, FORCE_CHAT_BRIDGE, UPSTREAM, DEFAULT_MODEL, MODEL_ALIASES
-    global DROP_REASONING, KEEP_BRIDGE_REASONING, IMAGE_MODE, VISION_CACHE
+    global DROP_REASONING, KEEP_BRIDGE_REASONING, IMAGE_MODE, VISION_CACHE, PROVIDER_STYLE
     global RATE_MIN_INTERVAL, RATE_MAX_CONCURRENT, RATE_MAX_RETRIES
     global RATE_RPM_LIMIT, RATE_RPM_WINDOW, _rpm_times
     global UPSTREAM_PROXY, _opener, _cooldown_until, _rate_last, _rate_slots
@@ -250,11 +264,20 @@ def bind_runtime(rt):
     CURRENT_RUNTIME = rt
     FORCE_CHAT_BRIDGE = (rt.wire_api or "responses").lower() == "chat"
     UPSTREAM = rt.upstream.rstrip("/")
+    PROVIDER_STYLE = getattr(rt, "provider_style", "agnes") or "agnes"
+    if PROVIDER_STYLE == "deepseek" and UPSTREAM.endswith("/v1"):
+        # DeepSeek base_url 是 https://api.deepseek.com（/responses、/chat/completions、/models 无 /v1）
+        UPSTREAM = UPSTREAM[:-3].rstrip("/")
     DEFAULT_MODEL = rt.model_upstream
     MODEL_ALIASES = dict(rt.model_aliases)
     DROP_REASONING = rt.drop_reasoning
     KEEP_BRIDGE_REASONING = rt.keep_bridge_reasoning
-    IMAGE_MODE = (rt.image_mode or "prepass").lower()
+    IMAGE_MODE = (rt.image_mode or "").lower()
+    if not IMAGE_MODE:
+        if PROVIDER_STYLE == "deepseek":
+            IMAGE_MODE = "native" if "flash" in (rt.model_upstream or "").lower() else "strip"
+        else:
+            IMAGE_MODE = "prepass"
     VISION_CACHE = rt.vision_cache
     RATE_MIN_INTERVAL = float(rt.min_interval)
     RATE_MAX_CONCURRENT = max(1, int(rt.max_concurrent))
@@ -274,6 +297,18 @@ def bind_runtime(rt):
     _rate_slots = threading.BoundedSemaphore(RATE_MAX_CONCURRENT)
     _rpm_times = deque()
     _stats = rt.stats
+
+
+def _upstream_url(path=""):
+    """拼接上游地址。DeepSeek 的端点不带 /v1 前缀（Codex 会发 /v1/responses 等），
+    这里统一去掉前导 /v1；其他供应商保持原样透传。"""
+    p = path or ""
+    if PROVIDER_STYLE == "deepseek":
+        if p.startswith("/v1/"):
+            p = p[3:]
+        elif p == "/v1":
+            p = ""
+    return UPSTREAM + p
 
 
 def set_request_context(runtime, request_id, method, path, event_bus=None):
@@ -538,15 +573,23 @@ def log(msg):
 
 
 def map_model(name):
-    """把 Codex 的模型名映射为 Agnes 的模型名。"""
+    """把 Codex 的模型名映射为当前上游模型名。
+
+    DeepSeek 只认自己的两个模型名：旧会话里的 agnes-* / gpt-* 一律归一到当前
+    profile 的上游模型（默认 deepseek-flash / deepseek-v4-pro），deepseek-* 保留。
+    """
     if not name:
         return DEFAULT_MODEL
+    if PROVIDER_STYLE == "deepseek":
+        if name.startswith("deepseek-"):
+            return name
+        return MODEL_ALIASES.get(name, DEFAULT_MODEL)
     if name.startswith("agnes-"):
         return name
     return MODEL_ALIASES.get(name, DEFAULT_MODEL)
 
 
-def flatten_tools(tools):
+def flatten_tools(tools, provider=None):
     """
     把 namespace 工具展平成独立 function 工具。
 
@@ -555,10 +598,15 @@ def flatten_tools(tools):
 
     返回 (新工具列表, namespace 展开表)
     展开表: {"ns__sub": "ns"} 用于把响应里的 tool_call 还原回 namespace
+
+    provider="deepseek" 时保留 DeepSeek 原生工具（custom apply_patch、web_search、
+    tool_search、deepseek_web_search / deepseek_read_url 等），不把 web_search 改名为
+    Agnes 的 web_search_preview。
     """
     if not tools:
         return tools, {}
 
+    style = (provider or PROVIDER_STYLE or "agnes").lower()
     out = []
     ns_map = {}
     for t in tools:
@@ -572,7 +620,7 @@ def flatten_tools(tools):
                     continue
                 stype = sub.get("type")
                 if stype != "function":
-                    # 非 function 的子工具 Agnes 不认，跳过
+                    # 非 function 的子工具 Agnes/DeepSeek 都不认 namespace 内嵌，跳过
                     continue
                 sub_name = sub.get("name", "")
                 if not sub_name:
@@ -587,6 +635,16 @@ def flatten_tools(tools):
                 )
                 out.append(flat)
                 ns_map[flat_name] = ns_name
+        elif style == "deepseek":
+            if ttype == "web_search_preview":
+                # Codex 旧搜索工具名 -> DeepSeek 的 web_search（v4-pro 服务端搜索）
+                ft = dict(t)
+                ft["type"] = "web_search"
+                out.append(ft)
+            else:
+                # function / custom(apply_patch) / web_search / tool_search /
+                # deepseek_web_search / deepseek_read_url 等原样透传
+                out.append(t)
         elif ttype in TOOL_TYPE_RENAMES:
             # Codex 用 web_search，Agnes 只认 web_search_preview
             ft = dict(t)
@@ -654,7 +712,133 @@ def restore_namespace_calls(payload, ns_map):
     return payload
 
 
-def sanitize_input(payload, keep_images=False):
+def _drop_private_fields(obj):
+    """递归移除私有透传字段（internal_chat_message_metadata_passthrough 等）。"""
+    changed = False
+    if isinstance(obj, dict):
+        for key in list(obj.keys()):
+            if key.startswith("internal_chat_message_metadata"):
+                obj.pop(key, None)
+                changed = True
+            else:
+                sub = obj[key]
+                if isinstance(sub, (dict, list)):
+                    changed = _drop_private_fields(sub) or changed
+    elif isinstance(obj, list):
+        for sub in obj:
+            if isinstance(sub, (dict, list)):
+                changed = _drop_private_fields(sub) or changed
+    return changed
+
+
+def _deepseek_apply_image_policy(content, keep_images):
+    """DeepSeek 原生图片开关：native 保留 input_image 块；文本模型替换为占位文本。
+
+    返回 (新内容, 图片块数, 是否改动)。仅处理 list 形态（message.content / output）。
+    """
+    if not isinstance(content, list):
+        return content, 0, False
+    imgs = 0
+    changed = False
+    out = []
+    for seg in content:
+        if isinstance(seg, dict) and seg.get("type") in ("input_image", "output_image", "image_url"):
+            imgs += 1
+            if keep_images:
+                out.append(seg)
+            else:
+                out.append({"type": "input_text", "text": IMAGE_OMIT_TEXT})
+                changed = True
+        else:
+            out.append(seg)
+    return (out if changed else content), imgs, changed
+
+
+def _sanitize_input_deepseek(payload, keep_images=False, image_mode=None):
+    """DeepSeek 兼容清洗：不像 Agnes 那样压扁/丢弃原生 item。
+
+    - 白名单按 DeepSeek Responses 文档：message / function_call / function_call_output /
+      custom_tool_call / custom_tool_call_output / reasoning / web_search_call /
+      tool_search_call / tool_search_output；其他类型丢弃。
+    - function_call_output.output 保持原样（字符串或内容块列表），不压扁成字符串。
+    - 图片：image_mode=native（deepseek-flash）保留 input_image；text-only（v4-pro）替换成
+      占位文本，绝不把图片发给纯文本模型吃 400。
+    - reasoning 仅保留 type/id/content（剥掉 DeepSeek 不支持的 summary / encrypted_content）。
+    """
+    items = payload.get("input")
+    if not isinstance(items, list):
+        return False, [], []
+    mode = (image_mode or IMAGE_MODE or "native").lower()
+    keep_img = mode == "native"
+    changed = False
+    notes = []
+    extracted = []
+    kept = []
+
+    for it in items:
+        if not isinstance(it, dict):
+            changed = True
+            notes.append("dropped non-dict item")
+            continue
+        itype = it.get("type")
+        if itype == "additional_tools":
+            for key in ("tools", "additional_tools"):
+                v = it.get(key)
+                if isinstance(v, list) and v:
+                    extracted.extend(x for x in v if isinstance(x, dict))
+            changed = True
+            notes.append("extracted tools from additional_tools (deepseek)")
+            continue
+        if itype not in DEEPSEEK_INPUT_ITEMS:
+            changed = True
+            notes.append("dropped item type=%r (deepseek)" % itype)
+            continue
+
+        new_it = dict(it)
+        if _drop_private_fields(new_it):
+            changed = True
+            notes.append("stripped private fields (%s)" % itype)
+
+        if itype == "reasoning":
+            clean = {k: v for k, v in new_it.items() if k in DEEPSEEK_REASONING_FIELDS}
+            content = clean.get("content")
+            if isinstance(content, list):
+                blocks = []
+                for seg in content:
+                    if isinstance(seg, dict) and seg.get("type") in ("reasoning_text", "text"):
+                        blocks.append(seg)
+                    elif isinstance(seg, str):
+                        blocks.append({"type": "reasoning_text", "text": seg})
+                clean["content"] = blocks
+            if clean != it:
+                changed = True
+                notes.append("cleaned reasoning(%s) for deepseek" % clean.get("id", ""))
+            kept.append(clean)
+            continue
+
+        if itype == "message":
+            new_content, imgs, ch = _deepseek_apply_image_policy(new_it.get("content"), keep_img)
+            if ch:
+                new_it["content"] = new_content
+                changed = True
+                notes.append("replaced %d image block(s) for deepseek text-only" % imgs)
+        elif itype in ("function_call_output", "custom_tool_call_output"):
+            new_output, imgs, ch = _deepseek_apply_image_policy(new_it.get("output"), keep_img)
+            if ch:
+                new_it["output"] = new_output
+                changed = True
+                notes.append("replaced %d image block(s) in %s for deepseek text-only" % (imgs, itype))
+
+        if new_it != it:
+            changed = True
+        kept.append(new_it)
+
+    if changed:
+        payload["input"] = kept
+    return changed, notes, extracted
+
+
+def sanitize_input(payload, keep_images=False, provider=None, image_mode=None):
     """
     清洗 Responses 请求的 input 数组，让 Codex 新版形态兼容 Agnes：
 
@@ -671,8 +855,13 @@ def sanitize_input(payload, keep_images=False):
          （转 Chat 会变成 thinking part 触发 role 校验 400）。
          设 AGNES_DROP_REASONING=1 可恢复旧的"全部丢弃"行为。
        - 其它白名单外的类型一律剥掉。
+    provider="deepseek"（或全局 PROVIDER_STYLE=deepseek）时改走
+    _sanitize_input_deepseek()，保留 DeepSeek 原生 item 与工具调用历史。
     返回 (是否改动, 清洗明细, 提取出的工具列表)
     """
+    style = (provider or PROVIDER_STYLE or "agnes").lower()
+    if style == "deepseek":
+        return _sanitize_input_deepseek(payload, keep_images=keep_images, image_mode=image_mode)
     items = payload.get("input")
     if not isinstance(items, list):
         return False, [], []
@@ -796,7 +985,12 @@ def rewrite_request(body_bytes, default_model):
     if not isinstance(j, dict):
         return body_bytes, {}, False, False
 
-    chat_mode = FORCE_CHAT_BRIDGE or responses_input_has_image(j)
+    if PROVIDER_STYLE == "deepseek":
+        # DeepSeek Responses 原生支持 input_image 与工具调用，图片不再触发 Chat 桥；
+        # 只有显式 wire_api=chat / image_mode=bridge 才走桥。
+        chat_mode = FORCE_CHAT_BRIDGE or (IMAGE_MODE == "bridge" and responses_input_has_image(j))
+    else:
+        chat_mode = FORCE_CHAT_BRIDGE or responses_input_has_image(j)
     changed = False
     ns_map = {}
 
@@ -816,7 +1010,8 @@ def rewrite_request(body_bytes, default_model):
         with _lock:
             _stats["turn_rule_injected"] = _stats.get("turn_rule_injected", 0) + 1
 
-    input_changed, notes, extracted = sanitize_input(j, keep_images=chat_mode)
+    input_changed, notes, extracted = sanitize_input(
+        j, keep_images=chat_mode, provider=PROVIDER_STYLE, image_mode=IMAGE_MODE)
     if input_changed:
         changed = True
 
@@ -829,7 +1024,7 @@ def rewrite_request(body_bytes, default_model):
 
     # namespace 展平（合并后统一处理）
     if tools:
-        new_tools, ns_map = flatten_tools(tools)
+        new_tools, ns_map = flatten_tools(tools, provider=PROVIDER_STYLE)
         if ns_map:
             with _lock:
                 _stats["flattened_tools"] += 1
@@ -965,7 +1160,7 @@ def _vision_describe_one(image_url, headers):
     h["Content-Type"] = "application/json"
     h["Accept"] = "application/json"
     h["Content-Length"] = str(len(body))
-    req = urllib.request.Request(UPSTREAM + "/v1/chat/completions",
+    req = urllib.request.Request(_upstream_url("/v1/chat/completions"),
                                  data=body, method="POST", headers=h)
     t0 = time.monotonic()
     try:
@@ -1496,7 +1691,7 @@ class Handler(BaseHTTPRequestHandler):
             return
 
         req = urllib.request.Request(
-            UPSTREAM + self.path, data=body if body else None, method=method, headers=headers
+            _upstream_url(self.path), data=body if body else None, method=method, headers=headers
         )
 
         t0 = time.monotonic()
@@ -1613,11 +1808,19 @@ class Handler(BaseHTTPRequestHandler):
     def _sse_json(raw):
         """从 SSE 事件块提取 data: JSON；无/坏 data 返回 None。"""
         for line in raw.split(b"\n"):
-            if line.startswith(b"data: ") and not line.startswith(b"data: [DONE]"):
+            line = line.rstrip(b"\r")
+            if line.startswith(b"data:"):
+                payload = line[5:].strip()
+                if not payload or payload == b"[DONE]":
+                    continue
                 try:
-                    return json.loads(line[6:])
+                    obj = json.loads(payload)
                 except Exception:
                     return None
+                # 兼容仅带 event 字段（而非 type）的 SSE JSON
+                if isinstance(obj, dict) and not obj.get("type") and isinstance(obj.get("event"), str):
+                    obj["type"] = obj["event"]
+                return obj
         return None
 
     @staticmethod
@@ -1694,7 +1897,7 @@ class Handler(BaseHTTPRequestHandler):
                     if isinstance(ev, dict):
                         et = ev.get("type") or ""
                         et_counts[et] = et_counts.get(et, 0) + 1
-                        if et in ("response.completed", "response.failed"):
+                        if et in ("response.completed", "response.incomplete", "response.failed"):
                             saw_completed = True
                         if et == "response.output_text.delta":
                             text_buf.append(ev.get("delta") or "")
@@ -1761,7 +1964,7 @@ class Handler(BaseHTTPRequestHandler):
                                {"kind": _kind, "nudges_left": nudges_left})
                     h = dict(headers)
                     h["Content-Length"] = str(len(new_body))
-                    req = urllib.request.Request(UPSTREAM + self.path, data=new_body,
+                    req = urllib.request.Request(_upstream_url(self.path), data=new_body,
                                                  method="POST", headers=h)
                     try:
                         resp2 = _open_with_ratelimit(req, "plan-continue %s" % self.path)
@@ -1807,7 +2010,7 @@ class Handler(BaseHTTPRequestHandler):
                            {"kind": "empty", "nudges_left": nudges_left})
                 h = dict(headers)
                 h["Content-Length"] = str(len(new_body))
-                req = urllib.request.Request(UPSTREAM + self.path, data=new_body,
+                req = urllib.request.Request(_upstream_url(self.path), data=new_body,
                                              method="POST", headers=h)
                 try:
                     resp2 = _open_with_ratelimit(req, "auto-continue %s" % self.path)
@@ -1852,7 +2055,7 @@ class Handler(BaseHTTPRequestHandler):
         并把 Chat 的流式响应实时转写成 Responses SSE 事件流回给 Codex。
         """
         t0 = time.monotonic()
-        url = UPSTREAM + "/v1/chat/completions"
+        url = _upstream_url("/v1/chat/completions")
         h = dict(headers)
         h["Content-Type"] = "application/json"
         h["Accept"] = "text/event-stream"

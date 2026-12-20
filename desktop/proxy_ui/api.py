@@ -172,7 +172,28 @@ class ConsoleService:
 
     def _test_profile(self, params):
         profile_id = params.get("profile_id") or None
-        profile = self.store.get_profile(profile_id)
+        saved = None
+        if profile_id:
+            try:
+                saved = self.store.get_profile(profile_id)
+            except KeyError:
+                saved = None
+        form = params.get("profile") or {}
+        if isinstance(form, dict) and form:
+            # 用表单当前值测试（含尚未保存的新 API Key），空 Key 回退到已保存的值。
+            merged = dict(saved or {})
+            for key, value in form.items():
+                if key == "api_key" or value is None:
+                    continue
+                merged[key] = value
+            incoming_key = form.get("api_key") or ""
+            if incoming_key:
+                merged["api_key"] = incoming_key
+            profile = merged
+        else:
+            profile = saved
+        if not profile:
+            return {"ok": False, "status_code": 0, "duration_ms": 0, "error": "profile not found"}
         result = test_profile(profile)
         self._audit("test_profile", profile_id=profile_id, ok=bool(result.get("ok")),
                     status_code=result.get("status_code"))

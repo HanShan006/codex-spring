@@ -26,7 +26,7 @@ ChatGPT 桌面端的 Codex 只允许改 `base_url`，SDK 是内置的、改不�
 
 codex-spring 把这些差异挡在本地一层，让上游看到的是它认识的请求，让 Codex 收到的仍是它期望的 Responses SSE。
 
-> **一句话定位**：它不是通用网关，只解决「一个 Codex 桌面端 + 一个上游」这件事，所以核心 CLI 能做成单文件、零依赖、双击自启。
+> **一句话定位**：它不是通用网关，只解决「一个 Codex 桌面端 + 一个上游」这件事（桌面控制台可按配置档在 Agnes / DeepSeek 之间切换），所以核心 CLI 能做成单文件、零依赖、双击自启。
 >
 > 需要可视化管理时，可以使用 [`desktop/` 桌面控制台](desktop/README.md)：**默认浏览器模式**启动本地回环页面（Python 3.9+ 标准库即可，无需 pywebview / pyobjc），也保留 pywebview 独立窗口可选入口。支持启动/停止、Profile 管理、Key 掩码、Codex 配置同步和实时请求监控。CLI 与桌面控制台并存，前者仍保持零依赖。浏览器模式带随机 token + HttpOnly cookie 鉴权，仅监听 127.0.0.1 并校验 Host/Origin，防止明文 Key 暴露到局域网。
 
@@ -51,8 +51,8 @@ cd desktop
 
 界面分左右两栏：
 
-- **左侧 · 配置**：选/建配置档，填 Provider URL、模型名和 Key（默认掩码，点"显示"才明文），可调并发、限速、重试和协议开关。
-  - 点「测试」验证上游 Key 和 URL 是否可用。
+- **左侧 · 配置**：点「**新建**」先在厂商卡片里选模型（Agnes 3.0 Flash / DeepSeek Flash / DeepSeek V4 Pro / OpenAI 兼容 / Custom）——不同厂商会载入各自的默认 URL、模型名、上下文、图片模式与限流参数；**创建后厂商与模型锁定**（表单只读，后端也会忽略对这些字段的修改），要换厂商请再新建一个配置档。填好 API Key（默认掩码，点"显示"才明文）后，可调并发、限速、重试和协议开关。
+  - 点「测试」验证上游 Key 和 URL 是否可用（测试会直接使用表单里当前填写的 URL、模型与刚输入但尚未保存的 API Key；Key 留空则沿用已保存的 Key）。测试通过后点 Key 行右侧的「应用」只会把当前表单与 Key **保存进控制台配置**（`profiles.json`，不写 Codex、不重启代理）；要让新配置对 Codex 与正在运行的代理生效，点底部「保存并应用到 Codex」（写 `config.toml` / `models.json` 并重启内嵌代理）。
   - 点「启动」启动内嵌代理（端口 `15721`），「停止」/「重启」同理。
   - 点「保存并应用到 Codex」把配置事务化写入 `~/.codex/config.toml` 和 `models.json`，失败自动备份回滚；之后**新开 Codex 会话**最稳。
   - 点「还原 Codex」清除登录态、API Key 与代理路由，让 Codex 回到干净的官方未登录状态：先调用 `codex logout` 清除系统钥匙串里的 ChatGPT 登录凭证，并删除 `auth.json`（不会写成 `{}`——空对象会被 Codex 当作默认 ChatGPT 登录态）；`config.toml` 移除 `forced_login_method` / `preferred_auth_method` 以及所有 provider 的 `experimental_bearer_token` / `env_key`；若存在指向本机中转（`127.0.0.1` / `localhost`）的 `[model_providers.*]` 段，同时移除这些段以及顶层的 `model`、`model_provider`、`model_catalog_json` 覆盖，恢复官方 ChatGPT 默认模型（否则重新登录后仍显示 agnes 模型、请求仍发往未启动的本地中转）；若仍有自定义 provider，再写入 `requires_openai_auth = true`（否则 Codex 会以无需认证模式直接进入应用，跳过登录界面）。原文件先备份，还原后需完全退出并重启 Codex，重新打开会进入登录流程，登录后使用官方模型。
@@ -64,6 +64,32 @@ Key 只明文存在运行目录的 `profiles.json`（权限 `600`，已 `.gitign
 
 - **切到 Agnes**：① 左侧点「启动」确认内嵌代理在 `127.0.0.1:15721` 运行 → ② 点「保存并应用到 Codex」（写入顶层 `model` / `model_provider` / `model_catalog_json` 与 `[model_providers.<name>]` 段，并同步 `models.json` 模型目录）→ ③ 完全退出 Codex（`Cmd+Q`）再重新打开，**新开一个会话**（`Cmd+N`）——模型选择器里即是 `Agnes 3.0 Flash` 等 Agnes 模型，请求经本地中转发出。注意：**旧会话会绑定创建时的模型提供方**（rollout 的 `session_meta.model_provider`），切到 Agnes 后在旧会话里继续发消息仍会走原来的 provider，所以切换后请新开会话（旧会话可归档/删除）。
 - **切回官方 ChatGPT**：① 点「还原 Codex」→ ② 完全退出并重开 Codex，**新开会话**（如需登录先登录，且需要真实 OpenAI API Key 或 ChatGPT 账号，DEMO Key 会 401）→ 模型选择器恢复为官方 ChatGPT 模型，不再依赖本地中转。
+
+### 🐋 接入 DeepSeek（Flash / V4 Pro）
+
+DeepSeek 官方已提供面向 Codex 的 **Responses API**（`POST /responses`，`base_url = https://api.deepseek.com`，无状态、不认 `store` / `previous_response_id`，不支持字段静默忽略）。桌面控制台内置两个预设：
+
+| 预设 | 模型 | 图片 | 说明 |
+| --- | --- | --- | --- |
+| **DeepSeek Flash** | `deepseek-flash` | ✅ 原生 `input_image`（含工具截图） | 图片直接透传，**不走 prepass 转写**；1M 上下文；支持 `custom` 工具 `apply_patch`、`tool_search`（客户端延迟加载工具）、`deepseek_web_search` / `deepseek_read_url` |
+| **DeepSeek V4 Pro** | `deepseek-v4-pro` | ❌ 纯文本 | 上下文里的图片会被替换为占位文本（不会给纯文本模型发图吃 400）；额外支持服务端 `web_search`（执行不计费） |
+
+操作步骤：
+
+1. 在左侧配置档里点「新建」，在弹出的厂商卡片里选择 `DeepSeek Flash` 或 `DeepSeek V4 Pro`（卡片上标明默认模型与能力；创建后厂商与模型锁定，需要切换模型请在新建时另选一个配置档）。
+2. 填入 [DeepSeek Platform](https://platform.deepseek.com/api_keys) 的 API Key，点「测试」——控制台会请求 `https://api.deepseek.com/models` 校验。
+3. 点「启动」→「保存并应用到 Codex」→ 完全退出并重开 Codex，**新开会话**。
+
+接入细节：
+
+- **路径归一化**：Codex 会向本地代理发 `/v1/responses`，中转转给 DeepSeek 时自动去掉 `/v1` 前缀（`/responses`、`/chat/completions`、`/models`）；即使 Provider URL 误填了 `/v1` 结尾也会自动修掉。
+- **供应商专用兼容层**：Agnes 走原来的清洗（丢弃 custom 工具、`function_call_output` 压成字符串、`web_search` 改名、图片 prepass）；DeepSeek 走原生透传（保留 `custom_tool_call(_output)`、`web_search_call`、`tool_search_*`、`input_image`，`function_call_output` 保持内容块列表，`reasoning` 只保留 `type/id/content` 剥掉 DeepSeek 不支持的 `summary` / `encrypted_content`）。`namespace` 工具仍会展平以便兼容。
+- **模型目录**：应用时同步写 `models.json` —— Flash 声明 `input_modalities: ["text","image"]`、`supports_search_tool: true`、`apply_patch_tool_type: "freeform"`、`supports_image_detail_original: true`；V4 Pro 声明纯文本 `["text"]`、`supports_search_tool: false`。推理档位 `low / high / max`，默认 `high`。
+- **限速模型不同**：DeepSeek 是**并发制**（账号粒度 Flash 2500 / V4 Pro 500 并发，超了才 429），不是 Agnes 的 10 RPM。预设默认 `最小间隔 0`、`RPM 上限 0（关闭滑动窗口）`、`最大并发 4`、`重试 4`，仍保留 429/5xx 退避与全局冷却。
+- **图片模式**：Flash 预设锁定 `native`（原生图片直连 `/responses`）；V4 Pro 预设锁定 `strip`（图片换占位文本）；Agnes 预设只能选 `prepass` / `bridge`，OpenAI 兼容 / Custom 可选全部模式。
+- **旧会话模型名**：DeepSeek 风格下 `agnes-*` / `gpt-*` 会自动归一到当前 DeepSeek 模型，但旧 Codex 会话仍绑定创建时的 provider，切换后建议新开会话（与 Agnes 相同）。
+- **未自动写入的官方增强项**：DeepSeek 官方脚本还会写 `[features] standalone_web_search = true`（Codex Alpha Search）、`[desktop] enabled-reasoning-efforts`、`tool_mode: "code_mode_only"`（Code Mode / Computer Use / Browser Use）以及 `preferred_auth_method = "apikey"` + `forced_login_method = "api"`（免 ChatGPT 登录）。本中转为保持与现有「干净切换 / 还原 Codex」流程一致，**不自动改这些项**——桌面端仍沿用现有 ChatGPT 登录态 + 本地 `PROXY_MANAGED` 凭据；如需 Alpha Search 或 Code Mode，请按 DeepSeek 官方接入说明手动追加。
+- DeepSeek 的 Responses 流以 `response.completed` / **`response.incomplete`**（达到 `max_output_tokens` 截断）/ `response.failed` 结束，**没有 `data: [DONE]`**；中转已把 `response.incomplete` 视为正常终止事件，不会误报断流。
 
 > 想要独立桌面窗口而非浏览器标签页？先 `python3 -m pip install -r desktop/proxy_ui/requirements.txt`（macOS 原生窗口再加 `pyobjc`），再运行 `desktop/proxy_ui/run.sh`（Windows 用 `.bat`）。两种入口共用同一套前端，功能完全一致。更多实现细节见 [`desktop/proxy_ui/README.md`](desktop/proxy_ui/README.md)。
 
@@ -135,6 +161,7 @@ curl http://127.0.0.1:15721/v1/models -H "Authorization: Bearer $KEY"
 | `429 Too Many Requests` 重试风暴 | 每轮百 K token 的大请求触发配额限流；单请求退避时并发请求继续撞                            | 全局限速（最小间隔 + 60s 滑动窗口 RPM 上限 + 并发上限）+ 429 长退避（10s 起，上限 60s）+ Retry-After 双格式解析 + **429 全局冷却**；每次重试重建干净 Request（避免 ProxyHandler 改写对象导致退化成 GET 404），代理层消化不耗 Codex 重试预算 |
 | 上游流中途断掉                      | 直通流被提前掐断、没有 `response.completed`                                | 合成 `response.failed` SSE 收尾，Codex 明确感知失败并走自身重试                                                                                   |
 | **空消息 / 只写计划就收工**            | 模型输出 `""` 或 `\n\n`；或输出一整段交接摘要后 `stop`，零工具调用                     | **自动续跑**：拦下空回合/计划回合，追加「立即执行」指令向上游重发，最多 2 次；Codex 不消耗回合，用户不用手打「继续」                                                                |
+| **换供应商时字段不兼容**             | Agnes 不认 DeepSeek/Codex 原生字段（`custom_tool_call`、`web_search_call`、`tool_search_*`、`input_image`）；DeepSeek 认 `custom apply_patch` 且不需要 `/v1` 前缀 | **按供应商切换兼容层**：Agnes 走原生清洗 + prepass；DeepSeek 原生直通 `/responses`（自动去 `/v1`、保留原生图片与自定义工具、`reasoning` 剥掉不支持的 `summary`/`encrypted_content`）；纯文本 V4 Pro 自动把图片换占位文本 |
 
 > 最后一项是本项目最有辨识度的能力：计划回合检测只在强特征下触发（显式 `CONTEXT CHECKPOINT`，或长文本 + 多个「执行计划/下一步」标记且有零工具调用），不会误伤正常的长篇问答。
 
@@ -158,6 +185,8 @@ flowchart LR
 4. 响应侧：`restore_namespace_calls()` 还原工具调用；限速、退避、断流收尾；产出检测 + 空/计划/承诺回合自动续跑。
 
 > 旧方案（`convert_to_chat()` + `_bridge_chat()` 整条会话转写）保留在代码里，设 `CODEX_SPRING_IMAGE_MODE=bridge` 可回滚。默认 `prepass` 为上面的新架构。
+>
+> 上面的流程图描述 CLI（`spring_proxy.py`，Agnes 链路）。**桌面控制台的 DeepSeek 配置档**走另一条原生路径：`/v1/responses → /responses` 直连，图片模式 `native` 时不清洗 `input_image`、不触发 Chat 桥，工具定义原样透传（仅 `namespace` 展平），`custom_tool_call` / `web_search_call` / `tool_search_*` 等历史 item 原样回传；纯文本模型走 `strip` 模式把图片替换成 `[图片已省略：当前模型不支持图片输入]`。
 
 ## ⚙️ 配置参考
 
@@ -182,7 +211,7 @@ flowchart LR
 ## ❓ FAQ
 
 **Q：上游原生完整支持 Responses API（含图片、reasoning），还需要吗？**  
-A：不需要。那种情况直接把 `base_url` 指向上游即可。
+A：纯直连当然可以（例如按 DeepSeek 官方说明手写 `config.toml`）。保留本中转的额外价值是：Key 只存在控制台不写入 `config.toml`、Agnes/DeepSeek/官方一键切换与「还原 Codex」、请求时间线与事件排查、429/5xx 退避、以及 Agnes 专属的 prepass 与空回合自动续跑。DeepSeek 配置档会自动用原生直通模式（自动去 `/v1`、保留图片与 custom 工具），不受 Agnes 清洗影响。
 
 **Q：为什么不让 Codex 自己重试？**  
 A：空回合/计划回合时 `response.completed` 本身就来了，Codex 认为回合正常结束，根本不会重试。代理层拦下来重发，用户才不用手打「继续」。
@@ -191,7 +220,7 @@ A：空回合/计划回合时 `response.completed` 本身就来了，Codex 认�
 A：会多一次上游请求。但两次空回合/计划回合上限，且大请求通常命中上游 prompt cache；相比「任务根本没做完」，代价很小。可通过 `CODEX_SPRING_MIN_INTERVAL` 控制节奏。
 
 **Q：换了供应商报 400 怎么办？**  
-A：看 `docs/TROUBLESHOOTING.md` 的字段对照表，定位是哪个新字段，改 `sanitize_input()` / `convert_to_chat()`。欢迎带脱敏日志开 issue。
+A：先确认当前配置档是在新建时选对了模型厂商（Agnes / DeepSeek Flash / DeepSeek V4 Pro）——预设在创建时确定且之后不可更改，它决定走 Agnes 清洗还是 DeepSeek 原生透传；如选错请新建一个配置档。仍报错时看 `docs/TROUBLESHOOTING.md` 的字段对照表，定位是哪个新字段，改 `sanitize_input()` / `convert_to_chat()`。欢迎带脱敏日志开 issue。
 
 **Q：这能提升模型能力吗？**  
 A：不能。超大上下文（>150K）的行为退化、交接摘要复读属于模型能力上限，本桥只负责协议兼容和回合续跑。请配好 `auto_compact_token_limit`，并遵循「一会话一任务」。
